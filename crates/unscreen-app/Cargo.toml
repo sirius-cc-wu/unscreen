@@ -1,0 +1,18 @@
+[package]
+name = "unscreen-app"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]
+mobile = ["dioxus/mobile"]
+
+[dependencies]
+dioxus = { version = "0.6" }
+unscreen-core = { path = "../unscreen-core" }
+directories = "5.0"
+thiserror = "1.0"
+
+[dev-dependencies]
+tempfile = "3.0"
