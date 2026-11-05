@@ -56,6 +56,14 @@ cargo run -p unscreen-app
 cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings
 ```
 
+### Build Android APK
+```bash
+cargo install cargo-ndk
+cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p unscreen-app --no-default-features --features mobile
+cd android && ./gradlew assembleRelease
+```
+The compiled APK will be located at `android/app/build/outputs/apk/release/app-release.apk`.
+
 ---
 
 ## Specifications & Verification

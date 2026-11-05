@@ -1,3 +1,9 @@
 /target/
 .worktrees/
 dist/
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+android/app/src/main/jniLibs/

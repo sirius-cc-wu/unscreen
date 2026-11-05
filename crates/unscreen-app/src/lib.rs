@@ -181,3 +181,11 @@ pub fn App() -> Element {
         }
     }
 }
+
+/// Native activity entrypoint for Android target.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub fn android_main(_app: android_activity::AndroidApp) {
+    #[cfg(feature = "mobile")]
+    dioxus::mobile::launch(App);
+}
