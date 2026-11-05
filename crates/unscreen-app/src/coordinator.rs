@@ -71,7 +71,10 @@ impl SessionCoordinator {
     ///
     /// Stale Resume Rule: <= 2s past expiration triggers live audio/haptic cues;
     /// > 2s suppresses sensory cues (assumes background alarm already sounded).
-    pub fn tick(&mut self, current_epoch_secs: u64) -> Result<Option<SessionTickResult>, CoordinatorError> {
+    pub fn tick(
+        &mut self,
+        current_epoch_secs: u64,
+    ) -> Result<Option<SessionTickResult>, CoordinatorError> {
         let mut session = match self.active_session.take() {
             Some(s) => s,
             None => return Ok(None),
@@ -104,7 +107,10 @@ impl SessionCoordinator {
     }
 
     /// Operation Contract 9: Abandons the active session with monotonic elapsed calculation.
-    pub fn abandon(&mut self, current_epoch_secs: u64) -> Result<Option<SessionLog>, CoordinatorError> {
+    pub fn abandon(
+        &mut self,
+        current_epoch_secs: u64,
+    ) -> Result<Option<SessionLog>, CoordinatorError> {
         let session = match self.active_session.take() {
             Some(s) => s,
             None => return Ok(None),
@@ -142,8 +148,10 @@ impl SessionCoordinator {
                 Ok(SessionRestoreResult::CompletedJustNow(log))
             }
             SessionRestoreResult::Resumed(active_session) => {
-                self.platform
-                    .schedule_completion_alarm(active_session.id, active_session.target_end_epoch_secs)?;
+                self.platform.schedule_completion_alarm(
+                    active_session.id,
+                    active_session.target_end_epoch_secs,
+                )?;
                 self.active_session = Some(active_session.clone());
                 Ok(SessionRestoreResult::Resumed(active_session))
             }
@@ -166,7 +174,9 @@ impl SessionCoordinator {
 
     /// Reads all historical session logs.
     pub fn load_history(&self) -> Result<Vec<SessionLog>, CoordinatorError> {
-        self.store.get_session_history().map_err(CoordinatorError::from)
+        self.store
+            .get_session_history()
+            .map_err(CoordinatorError::from)
     }
 
     /// Aggregates historical logs into daily focus totals for the given timezone offset.

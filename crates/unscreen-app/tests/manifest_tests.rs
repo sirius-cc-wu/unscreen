@@ -158,7 +158,8 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
 
     // 3. Rollback on platform failure (INV-05)
     mock_platform.set_fail_alarm(true);
-    let fail_result = coordinator.start_session(DurationPreset::TenMinutes, start_now_millis + 1000);
+    let fail_result =
+        coordinator.start_session(DurationPreset::TenMinutes, start_now_millis + 1000);
     assert!(
         fail_result.is_err(),
         "Session start must fail if alarm scheduling fails (INV-05)"

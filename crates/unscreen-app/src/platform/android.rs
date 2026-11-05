@@ -348,7 +348,9 @@ impl PlatformServices for AndroidPlatformServices {
                     PlatformError::Notification(format!("getSystemService(notification): {e}"))
                 })?
                 .l()
-                .map_err(|e| PlatformError::Notification(format!("notificationManager obj: {e}")))?;
+                .map_err(|e| {
+                    PlatformError::Notification(format!("notificationManager obj: {e}"))
+                })?;
 
             if !notification_manager.as_raw().is_null() {
                 // Cancel notification ID 1001 (matching CompletionAlarmReceiver.NOTIFICATION_ID)

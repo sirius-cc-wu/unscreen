@@ -85,9 +85,14 @@ fn test_ac_2_2_start_tick_restore_complete_idempotent() {
     assert!(store.load_active().expect("load active").is_none());
 
     // Further restore_on_launch returns Idle and does not duplicate history
-    let idle_restore = restarted_coordinator.restore_on_launch(2300).expect("idle restore");
+    let idle_restore = restarted_coordinator
+        .restore_on_launch(2300)
+        .expect("idle restore");
     assert_eq!(idle_restore, SessionRestoreResult::Idle);
-    assert_eq!(restarted_coordinator.load_history().expect("history").len(), 1);
+    assert_eq!(
+        restarted_coordinator.load_history().expect("history").len(),
+        1
+    );
 }
 
 #[test]
@@ -136,11 +141,19 @@ fn test_ac_2_4_gentle_friction_quit_lifecycle() {
     // Simulating user opening Gentle Friction modal at 1500s:
     // Modal display is UI state; coordinator session MUST remain intact and active
     assert!(coord.active_session().is_some());
-    assert_eq!(coord.active_session().unwrap().last_known_remaining_secs, 1800);
+    assert_eq!(
+        coord.active_session().unwrap().last_known_remaining_secs,
+        1800
+    );
 
     // Ticks continue while modal is visible
     let tick = coord.tick(1500).expect("tick");
-    assert!(matches!(tick, Some(SessionTickResult::Running { remaining_secs: 1300 })));
+    assert!(matches!(
+        tick,
+        Some(SessionTickResult::Running {
+            remaining_secs: 1300
+        })
+    ));
     assert!(coord.active_session().is_some());
 
     // Operator taps "Keep Focusing" (cancels dialog): active session continues undisturbed

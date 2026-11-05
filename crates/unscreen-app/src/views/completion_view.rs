@@ -4,10 +4,7 @@ use dioxus::prelude::*;
 use unscreen_core::SessionLog;
 
 #[component]
-pub fn CompletionView(
-    log: SessionLog,
-    on_dismiss: EventHandler<()>,
-) -> Element {
+pub fn CompletionView(log: SessionLog, on_dismiss: EventHandler<()>) -> Element {
     let completed_minutes = log.elapsed_secs / 60;
 
     rsx! {

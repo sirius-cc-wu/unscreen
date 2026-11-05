@@ -1,8 +1,8 @@
 //! Active session view presenting an OLED black countdown screen and gentle friction quit interception.
 
+use crate::components::FrictionDialog;
 use dioxus::prelude::*;
 use unscreen_core::DurationPreset;
-use crate::components::FrictionDialog;
 
 #[component]
 pub fn ActiveSessionView(
