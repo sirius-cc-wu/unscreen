@@ -1,0 +1,86 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test & Lint (Host & Android Target)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Desktop Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy, rustfmt
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Formatting
+        run: cargo fmt --check
+
+      - name: Run Workspace Tests
+        run: cargo test --workspace
+
+      - name: Host Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Android Target Clippy
+        run: cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings
+
+      - name: Build Desktop Binary (Release)
+        run: cargo build -p unscreen-app --release
+
+  release:
+    name: Publish Release Assets
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Desktop Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Desktop Release Binary
+        run: cargo build -p unscreen-app --release
+
+      - name: Package Desktop Artifact
+        run: |
+          mkdir -p dist
+          cp target/release/unscreen-app dist/unscreen-desktop-x86_64-linux
+          tar -czf dist/unscreen-desktop-x86_64-linux.tar.gz -C dist unscreen-desktop-x86_64-linux
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/unscreen-desktop-x86_64-linux.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
