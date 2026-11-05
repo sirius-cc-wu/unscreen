@@ -66,19 +66,14 @@ tags: [verification, qualification, gate2, code-review, unscreen-app, android, j
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | **Pass 1** | Spec Qualification | `Slice S3 Spec Reviewer` | **PASS** | 0 / 0 / 0 | 100% rule coverage, AC-3.1 to AC-3.3 verified. |
 | **Pass 1** | Code Quality | `Slice S3 Code Quality Reviewer` | **FAIL** | 0 / 4 / 0 | Identified clippy duplicate attribute, unwired platform adapter, and cancel intent mismatch. |
-| **Pass 2** | Spec Qualification | `Slice S3 Requal Spec Reviewer` | **PASS** | 0 / 0 / 0 | Confirmed all 4 remediations and verified complete invariant compliance. |
-| **Pass 2** | Code Quality | `Slice S3 Requal Code Quality Reviewer` | **PASS** | 0 / 0 / 0 | Verified clippy target 0 warnings, platform adapter wiring, and matching alarm cancel intent. |
+| **Pass 2 (Remediation)** | Spec Qualification | `Slice S3 Requal Spec Reviewer` | **PASS** | 0 / 0 / 0 | Confirmed all 4 remediations and verified complete invariant compliance. |
+| **Pass 2 (Remediation)** | Code Quality | `Slice S3 Requal Code Quality Reviewer` | **PASS** | 0 / 0 / 0 | Verified clippy target 0 warnings, platform adapter wiring, and matching alarm cancel intent. |
+| **Pass 3 (Trunk Re-Check)** | Spec Qualification | `S3 P2 Spec Reviewer` | **PASS** | 0 / 0 / 0 | Full rule coverage, manifest invariant AC-3.1–3.3, and ADR invariants re-confirmed on main. |
+| **Pass 3 (Trunk Re-Check)** | Code Quality | `S3 P2 Code Quality Reviewer` | **PASS** | 0 / 0 / 0 | Zero clippy warnings (host + aarch64 target), zero dead code, clean JNI descriptors re-confirmed. |
 
 ---
 
 ## 6. Final Verdict & Next Steps
 
-* **Verdict**: **VERIFIED (PASS)**
-* **Recommended Actions**:
-  1. Merge worktree branch `slice-3-android` into `main`.
-  2. Push `main` to remote repository `git@github.com:sirius-cc-wu/unscreen.git`.
-  3. Clean up the isolated worktree:
-     ```bash
-     bun /home/ccwu/Projects/egm-thinker/scripts/worktree.ts remove slice-3-android -d
-     ```
-  4. Declare project implementation **COMPLETE**.
+* **Verdict**: **VERIFIED (PASS) — UNANIMOUS CLEAN SHEET ACROSS TRUNK RE-CHECKS**
+* **Project Status**: Slices S1, S2, and S3 are 100% implemented, double-qualified, merged, and pushed to `main`.
