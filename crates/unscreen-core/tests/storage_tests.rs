@@ -1,0 +1,142 @@
+//! Storage persistence tests for unscreen-core JsonStore.
+
+use tempfile::tempdir;
+use unscreen_core::{DurationPreset, FocusSession, JsonStore, SessionLog, SessionState};
+
+/// AC-1.5: JsonStore atomic persistence:
+/// saving active session creates active_session.json;
+/// loading after crash restores session;
+/// clear_active is idempotent;
+/// duplicate log.id is not appended twice;
+/// missing files return Ok(None) and Ok(Vec::new()).
+#[test]
+fn test_ac_1_5_json_store_active_session_lifecycle() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store_dir = tmp.path().join("unscreen_storage");
+
+    // Creates directory automatically if missing
+    let store = JsonStore::new(&store_dir).expect("Failed to create JsonStore");
+    assert!(store_dir.exists());
+
+    // 1. Missing active session returns Ok(None)
+    let initial_active = store.load_active().expect("Failed to load active");
+    assert!(initial_active.is_none());
+
+    // 2. Saving active session creates active_session.json
+    let session = FocusSession::start(DurationPreset::TwentyMinutes, 1_700_000_000_000);
+    store
+        .save_active(&session)
+        .expect("Failed to save active session");
+
+    let active_path = store_dir.join("active_session.json");
+    assert!(active_path.exists());
+
+    // 3. Loading restores identical session state
+    let loaded = store
+        .load_active()
+        .expect("Failed to reload active")
+        .expect("Session missing");
+    assert_eq!(loaded, session);
+
+    // 4. Overwriting active session updates file atomically
+    let mut updated_session = session.clone();
+    updated_session.last_known_remaining_secs = 1000;
+    store
+        .save_active(&updated_session)
+        .expect("Failed to update active session");
+
+    let reloaded = store
+        .load_active()
+        .expect("Failed to reload active")
+        .expect("Session missing");
+    assert_eq!(reloaded.last_known_remaining_secs, 1000);
+
+    // 5. clear_active removes active_session.json
+    store
+        .clear_active()
+        .expect("Failed to clear active session");
+    assert!(!active_path.exists());
+    assert!(store.load_active().expect("Load failed").is_none());
+
+    // 6. clear_active is idempotent (succeeds even if file is already deleted)
+    store
+        .clear_active()
+        .expect("clear_active must be idempotent");
+}
+
+#[test]
+fn test_ac_1_5_json_store_history_lifecycle_and_deduplication() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store = JsonStore::new(tmp.path()).expect("Failed to initialize store");
+
+    // 1. Missing history file returns empty vector
+    let history = store.get_session_history().expect("Failed to load history");
+    assert!(history.is_empty());
+
+    let log1 = SessionLog {
+        id: 100,
+        preset: DurationPreset::ThirtyMinutes,
+        started_at_epoch_secs: 1000,
+        ended_at_epoch_secs: 2800,
+        planned_secs: 1800,
+        elapsed_secs: 1800,
+        state: SessionState::Completed,
+    };
+
+    let log2 = SessionLog {
+        id: 200,
+        preset: DurationPreset::SixtyMinutes,
+        started_at_epoch_secs: 5000, // Later in time
+        ended_at_epoch_secs: 8600,
+        planned_secs: 3600,
+        elapsed_secs: 3600,
+        state: SessionState::Completed,
+    };
+
+    // 2. Append log1
+    store.append_log(&log1).expect("Failed to append log1");
+    let history = store.get_session_history().expect("Failed to load history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0], log1);
+
+    // 3. Append log1 again (duplicate ID) -> deduplicated, length remains 1
+    store
+        .append_log(&log1)
+        .expect("Failed to append duplicate log1");
+    let history = store.get_session_history().expect("Failed to load history");
+    assert_eq!(history.len(), 1, "Duplicate log ID must not be appended");
+
+    // 4. Append log2 (started later) -> both present, sorted chronologically descending
+    store.append_log(&log2).expect("Failed to append log2");
+    let history = store.get_session_history().expect("Failed to load history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], log2, "Most recent session must be first");
+    assert_eq!(history[1], log1);
+
+    // Verify history file exists
+    assert!(tmp.path().join("session_history.json").exists());
+}
+
+#[test]
+fn test_no_leftover_temporary_files() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store = JsonStore::new(tmp.path()).expect("Failed to init store");
+
+    let session = FocusSession::start(DurationPreset::TenMinutes, 10_000);
+    store.save_active(&session).expect("Failed to save active");
+
+    let log = session.abandon(15);
+    store.append_log(&log).expect("Failed to append log");
+
+    // Verify no temporary .tmp files remain in store directory
+    let entries = std::fs::read_dir(tmp.path()).expect("read_dir failed");
+    for entry in entries {
+        let entry = entry.expect("valid entry");
+        let name = entry.file_name().to_string_lossy().to_string();
+        assert!(
+            !name.ends_with(".tmp"),
+            "Leftover temporary file found: {}",
+            name
+        );
+    }
+}

@@ -1,0 +1,247 @@
+//! Domain models and monotonic countdown math integration tests for unscreen-core.
+
+use unscreen_core::{
+    aggregate_daily_totals, DailySummary, DurationPreset, FocusSession, SessionLog,
+    SessionRestoreResult, SessionState, SessionTickResult,
+};
+
+/// AC-1.1: Initializing FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000)
+/// sets started_at_epoch_secs = 1000, target_end_epoch_secs = 2800,
+/// last_known_remaining_secs = 1800, state = SessionState::Active.
+#[test]
+fn test_ac_1_1_session_start() {
+    let now_millis = 1_000_000;
+    let session = FocusSession::start(DurationPreset::ThirtyMinutes, now_millis);
+
+    assert_eq!(session.id, 1_000_000);
+    assert_eq!(session.preset, DurationPreset::ThirtyMinutes);
+    assert_eq!(session.started_at_epoch_secs, 1000);
+    assert_eq!(session.target_end_epoch_secs, 2800);
+    assert_eq!(session.last_known_remaining_secs, 1800);
+    assert_eq!(session.state, SessionState::Active);
+}
+
+/// AC-1.2: evaluate_tick(1100) yields SessionTickResult::Running { remaining_secs: 1700 };
+/// simulated clock jump backward to 900 clamps to 1700 and does not rewind countdown.
+#[test]
+fn test_ac_1_2_monotonic_tick_and_backward_clock_jump() {
+    let mut session = FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000);
+
+    // Normal progression: 100 seconds elapsed
+    let tick1 = session.evaluate_tick(1100);
+    assert_eq!(
+        tick1,
+        SessionTickResult::Running {
+            remaining_secs: 1700
+        }
+    );
+    assert_eq!(session.last_known_remaining_secs, 1700);
+
+    // System clock jumps backward by 200 seconds to 900
+    let tick2 = session.evaluate_tick(900);
+    assert_eq!(
+        tick2,
+        SessionTickResult::Running {
+            remaining_secs: 1700
+        },
+        "Remaining time must be monotonically clamped and must not rewind"
+    );
+    assert_eq!(session.last_known_remaining_secs, 1700);
+
+    // System clock jumps forward again to 1200
+    let tick3 = session.evaluate_tick(1200);
+    assert_eq!(
+        tick3,
+        SessionTickResult::Running {
+            remaining_secs: 1600
+        }
+    );
+    assert_eq!(session.last_known_remaining_secs, 1600);
+}
+
+/// AC-1.3: evaluate_tick(2800) and reconcile_or_resume(2900) transition to Completed,
+/// returning SessionLog with state = Completed, elapsed_secs = 1800.
+#[test]
+fn test_ac_1_3_completion_and_reconcile() {
+    // Sub-case 1: evaluate_tick exact boundary
+    let mut session = FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000);
+    let tick_result = session.evaluate_tick(2800);
+
+    let expected_log = SessionLog {
+        id: 1_000_000,
+        preset: DurationPreset::ThirtyMinutes,
+        started_at_epoch_secs: 1000,
+        ended_at_epoch_secs: 2800,
+        planned_secs: 1800,
+        elapsed_secs: 1800,
+        state: SessionState::Completed,
+    };
+
+    assert_eq!(
+        tick_result,
+        SessionTickResult::Completed(expected_log.clone())
+    );
+    assert_eq!(session.state, SessionState::Completed);
+    assert_eq!(session.last_known_remaining_secs, 0);
+
+    // Sub-case 2: reconcile_or_resume on expired session (e.g. phone slept through completion)
+    let in_flight = FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000);
+    let restore_result = in_flight.reconcile_or_resume(2900);
+
+    assert_eq!(
+        restore_result,
+        SessionRestoreResult::CompletedJustNow(expected_log)
+    );
+
+    // Sub-case 3: reconcile_or_resume on in-flight session
+    let in_flight2 = FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000);
+    let restore_in_flight = in_flight2.reconcile_or_resume(1600);
+    match restore_in_flight {
+        SessionRestoreResult::Resumed(resumed) => {
+            assert_eq!(resumed.state, SessionState::Active);
+            assert_eq!(resumed.last_known_remaining_secs, 1200);
+        }
+        other => panic!("Expected SessionRestoreResult::Resumed, got {:?}", other),
+    }
+}
+
+/// AC-1.4: abandon(1600) yields SessionLog with state = Abandoned,
+/// monotonic elapsed_secs = 600, ended_at_epoch_secs = 1600.
+#[test]
+fn test_ac_1_4_abandonment_monotonic_elapsed() {
+    let mut session = FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000);
+    session.evaluate_tick(1200); // 200s elapsed, remaining = 1600
+    assert_eq!(session.last_known_remaining_secs, 1600);
+
+    // Abandon at 1600 (started at 1000, so 600s elapsed)
+    let log = session.abandon(1600);
+
+    assert_eq!(log.id, 1_000_000);
+    assert_eq!(log.preset, DurationPreset::ThirtyMinutes);
+    assert_eq!(log.started_at_epoch_secs, 1000);
+    assert_eq!(log.ended_at_epoch_secs, 1600);
+    assert_eq!(log.planned_secs, 1800);
+    assert_eq!(log.elapsed_secs, 600);
+    assert_eq!(log.state, SessionState::Abandoned);
+}
+
+/// AC-1.4 Edge Case: Abandonment with backward clock jump enforces monotonic clamping
+#[test]
+fn test_ac_1_4_abandonment_backward_clock_jump() {
+    let mut session = FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000);
+    session.evaluate_tick(1600); // remaining is now 1200 (600s elapsed)
+    assert_eq!(session.last_known_remaining_secs, 1200);
+
+    // System clock jumped backward to 1100 (which would naively indicate only 100s elapsed)
+    let log = session.abandon(1100);
+
+    // Monotonic clamping ensures remaining does not jump back to 1700; it stays 1200,
+    // so elapsed is preserved at 600 seconds!
+    assert_eq!(log.elapsed_secs, 600);
+    assert_eq!(log.state, SessionState::Abandoned);
+}
+
+/// AC-1.6: aggregate_daily_totals correctly calculates completed minutes and attempts
+/// using Euclidean day grouping.
+#[test]
+fn test_ac_1_6_aggregate_daily_totals() {
+    let offset_utc_plus_8 = 8 * 3600; // +28800s
+
+    let logs = vec![
+        // Session 1: Completed 20m on Day 100
+        SessionLog {
+            id: 1,
+            preset: DurationPreset::TwentyMinutes,
+            started_at_epoch_secs: 100 * 86400 + 1000 - 28800,
+            ended_at_epoch_secs: 100 * 86400 + 2200 - 28800,
+            planned_secs: 1200,
+            elapsed_secs: 1200,
+            state: SessionState::Completed,
+        },
+        // Session 2: Completed 45m on Day 100
+        SessionLog {
+            id: 2,
+            preset: DurationPreset::FortyFiveMinutes,
+            started_at_epoch_secs: 100 * 86400 + 5000 - 28800,
+            ended_at_epoch_secs: 100 * 86400 + 7700 - 28800,
+            planned_secs: 2700,
+            elapsed_secs: 2700,
+            state: SessionState::Completed,
+        },
+        // Session 3: Completed 60m on Day 100
+        SessionLog {
+            id: 3,
+            preset: DurationPreset::SixtyMinutes,
+            started_at_epoch_secs: 100 * 86400 + 10000 - 28800,
+            ended_at_epoch_secs: 100 * 86400 + 13600 - 28800,
+            planned_secs: 3600,
+            elapsed_secs: 3600,
+            state: SessionState::Completed,
+        },
+        // Session 4: Abandoned on Day 100 after 10m
+        SessionLog {
+            id: 4,
+            preset: DurationPreset::ThirtyMinutes,
+            started_at_epoch_secs: 100 * 86400 + 20000 - 28800,
+            ended_at_epoch_secs: 100 * 86400 + 20600 - 28800,
+            planned_secs: 1800,
+            elapsed_secs: 600,
+            state: SessionState::Abandoned,
+        },
+        // Session 5: Completed 30m on previous Day 99
+        SessionLog {
+            id: 5,
+            preset: DurationPreset::ThirtyMinutes,
+            started_at_epoch_secs: 99 * 86400 + 3000 - 28800,
+            ended_at_epoch_secs: 99 * 86400 + 4800 - 28800,
+            planned_secs: 1800,
+            elapsed_secs: 1800,
+            state: SessionState::Completed,
+        },
+    ];
+
+    let summaries = aggregate_daily_totals(&logs, offset_utc_plus_8);
+
+    assert_eq!(summaries.len(), 2);
+
+    // Day 100 (most recent, first in descending order)
+    assert_eq!(
+        summaries[0],
+        DailySummary {
+            date_epoch_day: 100,
+            total_completed_minutes: 125, // 20 + 45 + 60 = 125
+            total_attempts: 4,            // 3 completed + 1 abandoned
+        }
+    );
+
+    // Day 99
+    assert_eq!(
+        summaries[1],
+        DailySummary {
+            date_epoch_day: 99,
+            total_completed_minutes: 30,
+            total_attempts: 1,
+        }
+    );
+}
+
+#[test]
+fn test_all_presets_configuration() {
+    assert_eq!(DurationPreset::TenMinutes.as_seconds(), 600);
+    assert_eq!(DurationPreset::TwentyMinutes.as_seconds(), 1200);
+    assert_eq!(DurationPreset::ThirtyMinutes.as_seconds(), 1800);
+    assert_eq!(DurationPreset::FortyFiveMinutes.as_seconds(), 2700);
+    assert_eq!(DurationPreset::SixtyMinutes.as_seconds(), 3600);
+    assert_eq!(DurationPreset::NinetyMinutes.as_seconds(), 5400);
+    assert_eq!(DurationPreset::OneHundredTwentyMinutes.as_seconds(), 7200);
+
+    assert_eq!(DurationPreset::TenMinutes.as_str(), "10m");
+    assert_eq!(DurationPreset::TwentyMinutes.as_str(), "20m");
+    assert_eq!(DurationPreset::ThirtyMinutes.as_str(), "30m");
+    assert_eq!(DurationPreset::FortyFiveMinutes.as_str(), "45m");
+    assert_eq!(DurationPreset::SixtyMinutes.as_str(), "60m");
+    assert_eq!(DurationPreset::NinetyMinutes.as_str(), "90m");
+    assert_eq!(DurationPreset::OneHundredTwentyMinutes.as_str(), "120m");
+
+    assert_eq!(DurationPreset::ALL.len(), 7);
+}
