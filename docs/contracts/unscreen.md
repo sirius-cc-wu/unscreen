@@ -1,0 +1,412 @@
+---
+type: "Contract"
+title: "System Behavior Contract: Unscreen Core"
+description: "Domain model, ubiquitous language, and system sequence operation contracts for Unscreen Focus App"
+status: "approved"
+generated:
+  by: "eg-think"
+  at: "2026-11-05T23:12:45+08:00"
+verified:
+  by: "eg-resolve"
+  at: "2026-11-05T23:51:00+08:00"
+tags: [contract, ddd, ssd, ubiquitous-language, unscreen]
+---
+
+# System Behavior Contract: Unscreen Core
+
+## 1. Domain Model & Ubiquitous Language (Evans DDD)
+
+### Ubiquitous Language Glossary
+| Domain Term | Canonical Meaning & Semantic Boundary |
+| :--- | :--- |
+| `DurationPreset` | Discrete focus duration choices: `TenMinutes` (600s), `TwentyMinutes` (1200s), `ThirtyMinutes` (1800s), `FortyFiveMinutes` (2700s), `SixtyMinutes` (3600s), `NinetyMinutes` (5400s), `OneHundredTwentyMinutes` (7200s). |
+| `FocusSession` | The Aggregate Root representing an individual session from inception through completion or abandonment. |
+| `SessionState` | Discrete lifecycle states: `Active`, `Completed`, `Abandoned`. (App `Idle` is the absence of an active session). |
+| `GentleFriction` | Mindful speed bump modal in the UI presentation layer intercepting exit/back gestures during an active session, requiring explicit confirmation before abandonment. |
+| `ActiveSessionSnapshot` | Durable snapshot of an in-flight session written to `active_session.json` upon start, used to recover state across process death or reboot. |
+| `SessionLog` | Immutable historical record appended to `session_history.json` upon session termination (`Completed` or `Abandoned`). |
+| `DailySummary` | Aggregated view of total focused minutes and attempt counts for a calendar date. |
+| `PlatformServices` | Port trait defining abstract hardware operations (exact alarms, haptics, audio chimes, and notifications). |
+| `JsonStore` | Concrete atomic storage engine in `unscreen-core` providing atomic reads/writes to local disk. |
+| `SessionCoordinator` | Application runtime coordinator in `unscreen-app` wiring UI views, domain core, storage, and platform adapters. |
+
+### Formal Type & Interface Definitions
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Milliseconds since Unix epoch for globally unique, sortable session identification
+pub type SessionId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DurationPreset {
+    TenMinutes,
+    TwentyMinutes,
+    ThirtyMinutes,
+    FortyFiveMinutes,
+    SixtyMinutes,
+    NinetyMinutes,
+    OneHundredTwentyMinutes,
+}
+
+impl DurationPreset {
+    pub fn as_seconds(&self) -> u32 {
+        match self {
+            Self::TenMinutes => 600,
+            Self::TwentyMinutes => 1200,
+            Self::ThirtyMinutes => 1800,
+            Self::FortyFiveMinutes => 2700,
+            Self::SixtyMinutes => 3600,
+            Self::NinetyMinutes => 5400,
+            Self::OneHundredTwentyMinutes => 7200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionState {
+    Active,
+    Completed,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusSession {
+    pub id: SessionId,
+    pub preset: DurationPreset,
+    pub started_at_epoch_secs: u64,
+    pub target_end_epoch_secs: u64,
+    pub last_known_remaining_secs: u32,
+    pub state: SessionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLog {
+    pub id: SessionId,
+    pub preset: DurationPreset,
+    pub started_at_epoch_secs: u64,
+    pub ended_at_epoch_secs: u64,
+    pub planned_secs: u32,
+    pub elapsed_secs: u32,
+    pub state: SessionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTickResult {
+    Running { remaining_secs: u32 },
+    Completed(SessionLog),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRestoreResult {
+    Idle,
+    Resumed(FocusSession),
+    CompletedJustNow(SessionLog),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailySummary {
+    pub date_epoch_day: i64,
+    pub total_completed_minutes: u32,
+    pub total_attempts: u32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    #[error("Alarm scheduling failed: {0}")]
+    Alarm(String),
+    #[error("Haptic feedback failed: {0}")]
+    Haptics(String),
+    #[error("Audio playback failed: {0}")]
+    Audio(String),
+    #[error("Notification error: {0}")]
+    Notification(String),
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoordinatorError {
+    #[error("Storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("Platform error: {0}")]
+    Platform(#[from] PlatformError),
+    #[error("Session is already active")]
+    AlreadyActive,
+}
+
+pub trait PlatformServices: Send + Sync {
+    fn schedule_completion_alarm(&self, session_id: SessionId, target_epoch_secs: u64) -> Result<(), PlatformError>;
+    fn cancel_completion_alarm(&self) -> Result<(), PlatformError>;
+    fn trigger_haptic(&self) -> Result<(), PlatformError>;
+    fn play_completion_sound(&self) -> Result<(), PlatformError>;
+    fn cancel_notification(&self) -> Result<(), PlatformError>;
+}
+
+pub struct JsonStore {
+    base_dir: PathBuf,
+}
+
+impl JsonStore {
+    /// Creates or opens a JsonStore rooted at base_dir.
+    pub fn new(base_dir: impl Into<PathBuf>) -> Result<Self, StorageError>;
+    /// Atomically persists active session snapshot to active_session.json (via temp file rename).
+    pub fn save_active(&self, session: &FocusSession) -> Result<(), StorageError>;
+    /// Loads active session snapshot. Returns Ok(None) if active_session.json does not exist.
+    pub fn load_active(&self) -> Result<Option<FocusSession>, StorageError>;
+    /// Deletes active_session.json. Returns Ok(()) if the file does not exist (idempotent).
+    pub fn clear_active(&self) -> Result<(), StorageError>;
+    /// Appends session log to session_history.json. Idempotent by matching log.id (no duplicates).
+    pub fn append_log(&self, log: &SessionLog) -> Result<(), StorageError>;
+    /// Reads all session history. Returns Ok(Vec::new()) if session_history.json does not exist. Sorted chronologically descending.
+    pub fn get_session_history(&self) -> Result<Vec<SessionLog>, StorageError>;
+}
+
+pub struct SessionCoordinator {
+    store: JsonStore,
+    platform: Arc<dyn PlatformServices>,
+    active_session: Option<FocusSession>,
+    completed_session: Option<SessionLog>,
+}
+
+impl SessionCoordinator {
+    pub fn new(store: JsonStore, platform: Arc<dyn PlatformServices>) -> Self;
+    pub fn start_session(&mut self, preset: DurationPreset, now_millis: u64) -> Result<FocusSession, CoordinatorError>;
+    pub fn tick(&mut self, current_epoch_secs: u64) -> Result<Option<SessionTickResult>, CoordinatorError>;
+    pub fn abandon(&mut self, current_epoch_secs: u64) -> Result<Option<SessionLog>, CoordinatorError>;
+    pub fn restore_on_launch(&mut self, current_epoch_secs: u64) -> Result<SessionRestoreResult, CoordinatorError>;
+    pub fn active_session(&self) -> Option<&FocusSession>;
+    pub fn completed_session(&self) -> Option<&SessionLog>;
+    pub fn load_history(&self) -> Result<Vec<SessionLog>, CoordinatorError>;
+    pub fn load_daily_summaries(&self, local_timezone_offset_secs: i32) -> Result<Vec<DailySummary>, CoordinatorError>;
+    pub fn dismiss_completion(&mut self) -> Result<(), CoordinatorError>;
+}
+```
+
+---
+
+## 2. System Sequence Diagrams & Operation Contracts
+
+### Lifecycle Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Operator / UI
+    participant App as SessionCoordinator (unscreen-app)
+    participant Core as FocusSession (unscreen-core)
+    participant Storage as JsonStore (unscreen-core)
+    participant AlarmReceiver as Android CompletionAlarmReceiver
+    participant Port as PlatformServices Port
+
+    User->>App: start_session(preset, now_millis)
+    App->>Port: schedule_completion_alarm(session_id, target_end)
+    App->>Core: FocusSession::start(preset, now_millis)
+    Core-->>App: FocusSession (Active, target_end)
+    App->>Storage: save_active(&session)
+    App-->>User: Render ActiveSessionView
+
+    alt Screen Off & Sleeping -> Alarm Fires
+        Port->>AlarmReceiver: [OS Alarm Wakeup at target_end]
+        Note over AlarmReceiver: Checks IS_FOREGROUNDED flag. If foregrounded, suppresses chime/vibrate.
+        alt Phone Asleep / In Background
+            AlarmReceiver->>AlarmReceiver: Trigger haptics, chime & post notification via NotificationChannel
+        else App Currently Foregrounded
+            Note over AlarmReceiver: Suppress sensory alert (foreground tick owns celebration)
+        end
+        Note over AlarmReceiver: Sensory alerts only. No file I/O in background.
+    else User Unlocks / Launches App (Reconciliation)
+        User->>App: Launch / Resume
+        App->>Storage: load_active()
+        Storage-->>App: Some(session)
+        App->>Core: session.reconcile_or_resume(current_time)
+        alt Completed While Sleeping
+            Core-->>App: SessionRestoreResult::CompletedJustNow(log)
+            App->>Storage: append_log(&log)
+            App->>Storage: clear_active()
+            App->>Port: cancel_notification()
+            App-->>User: Render CompletionView
+        else Still In Flight
+            Core-->>App: SessionRestoreResult::Resumed(session)
+            App->>Port: schedule_completion_alarm(session.id, target_end)
+            App-->>User: Render ActiveSessionView
+        end
+    else User Triggers Exit (Gentle Friction)
+        User->>App: User requests exit (Back gesture / Quit)
+        App-->>User: Display FrictionDialog (in UI)
+        alt Keep Focusing
+            User->>App: Dismiss Dialog
+        else Confirm Abandon
+            User->>App: Confirm Abandon
+            App->>Core: session.abandon(current_time)
+            Core-->>App: SessionLog (Abandoned)
+            App->>Port: cancel_completion_alarm()
+            App->>Storage: append_log(&log)
+            App->>Storage: clear_active()
+            App-->>User: Return to PresetPickerView
+        end
+    end
+```
+
+---
+
+### Operation Contract 1: `FocusSession::start(preset: DurationPreset, now_millis: u64) -> FocusSession`
+* **Cross-References**: Rule 1 in `docs/requirements/unscreen.md`, `INV-05`
+* **Preconditions**:
+  - No active session exists.
+* **Postconditions**:
+  - A new `FocusSession` instance is created with `state = Active` and `id = now_millis`.
+  - `started_at_epoch_secs = now_millis / 1000`.
+  - `target_end_epoch_secs = started_at_epoch_secs + preset.as_seconds() as u64`.
+  - `last_known_remaining_secs = preset.as_seconds()`.
+
+---
+
+### Operation Contract 2: `FocusSession::evaluate_tick(&mut self, current_epoch_secs: u64) -> SessionTickResult`
+* **Cross-References**: Rule 2, Rule 4 in `docs/requirements/unscreen.md`, `INV-01`
+* **Preconditions**:
+  - Session state is `Active`.
+* **Postconditions**:
+  - If `current_epoch_secs >= target_end_epoch_secs`:
+    - `state` transitions to `Completed`.
+    - `last_known_remaining_secs = 0`.
+    - Returns `SessionTickResult::Completed(SessionLog { id: self.id, preset: self.preset, started_at_epoch_secs: self.started_at_epoch_secs, ended_at_epoch_secs: self.target_end_epoch_secs, planned_secs: self.preset.as_seconds(), elapsed_secs: self.preset.as_seconds(), state: SessionState::Completed })`.
+  - Else:
+    - Bounded raw calculation: $R_{\text{raw}} = target\_end\_epoch\_secs.\text{saturating\_sub}(current\_epoch\_secs).\min(self.preset.as\_seconds() \text{ as } u64) \text{ as } u32$.
+    - Monotonic clamping: $R_{\text{clamped}} = \min(last\_known\_remaining\_secs, R_{\text{raw}})$.
+    - `last_known_remaining_secs = R_{\text{clamped}}`.
+    - Returns `SessionTickResult::Running { remaining_secs: R_{\text{clamped}} }`.
+
+---
+
+### Operation Contract 3: `FocusSession::reconcile_or_resume(mut self, current_epoch_secs: u64) -> SessionRestoreResult`
+* **Cross-References**: Rule 2 (Examples 2.2, 2.3) in `docs/requirements/unscreen.md`, `INV-05`
+* **Preconditions**:
+  - Reconstructed from active snapshot upon app launch or resume.
+* **Postconditions**:
+  - If `current_epoch_secs >= self.target_end_epoch_secs`:
+    - `self.state = Completed`.
+    - Returns `SessionRestoreResult::CompletedJustNow(SessionLog { id: self.id, preset: self.preset, started_at_epoch_secs: self.started_at_epoch_secs, ended_at_epoch_secs: self.target_end_epoch_secs, planned_secs: self.preset.as_seconds(), elapsed_secs: self.preset.as_seconds(), state: SessionState::Completed })`.
+  - Else:
+    - Evaluates tick via `evaluate_tick(current_epoch_secs)`.
+    - Returns `SessionRestoreResult::Resumed(self)`.
+
+---
+
+### Operation Contract 4: `FocusSession::abandon(mut self, current_epoch_secs: u64) -> SessionLog`
+* **Cross-References**: Rule 3 in `docs/requirements/unscreen.md`, `INV-01`
+* **Preconditions**:
+  - Session state is `Active`.
+* **Postconditions**:
+  - Evaluates monotonic remaining time at abandonment moment:
+    $R_{\text{raw}} = target\_end\_epoch\_secs.\text{saturating\_sub}(current\_epoch\_secs).\min(self.preset.as\_seconds() \text{ as } u64) \text{ as } u32$.
+    $R_{\text{clamped}} = \min(self.last\_known\_remaining\_secs, R_{\text{raw}})$.
+  - Monotonic elapsed time: `elapsed = self.preset.as_seconds().saturating_sub(R_clamped)`.
+  - `self.state = Abandoned`.
+  - Returns `SessionLog { id: self.id, preset: self.preset, started_at_epoch_secs: self.started_at_epoch_secs, ended_at_epoch_secs: self.started_at_epoch_secs + elapsed as u64, planned_secs: self.preset.as_seconds(), elapsed_secs: elapsed, state: SessionState::Abandoned }`.
+
+---
+
+### Operation Contract 5: `SessionCoordinator::tick(&mut self, current_epoch_secs: u64) -> Result<Option<SessionTickResult>, CoordinatorError>`
+* **Cross-References**: Rule 4 in `docs/requirements/unscreen.md`, `INV-04`, `INV-05`
+* **Preconditions**:
+  - Called periodically by the UI tick loop (1Hz).
+* **Postconditions**:
+  - If `self.active_session` is `None`: returns `Ok(None)`.
+  - If `Some(mut session)`:
+    - Evaluates `result = session.evaluate_tick(current_epoch_secs)`.
+    - If `SessionTickResult::Running { remaining_secs }`:
+      - Updates `self.active_session = Some(session)`.
+      - Returns `Ok(Some(result))`.
+    - If `SessionTickResult::Completed(log)`:
+      - Calls `self.platform.cancel_completion_alarm()`.
+      - Calls `self.platform.cancel_notification()`.
+      - **Stale Resume Rule**:
+        - If `current_epoch_secs <= log.ended_at_epoch_secs + 2`: live foreground completion; dispatches `self.platform.trigger_haptic()` and `self.platform.play_completion_sound()` (errors logged as warnings).
+        - Else: unfreezing tick $>2\text{s}$ after expiration; sensory alert is suppressed (handled by native alarm receiver while sleeping).
+      - Appends `self.store.append_log(&log)` (idempotent).
+      - Clears `self.store.clear_active()`.
+      - Sets `self.active_session = None` and `self.completed_session = Some(log.clone())`.
+      - Returns `Ok(Some(SessionTickResult::Completed(log)))`.
+
+---
+
+### Operation Contract 6: `aggregate_daily_totals(logs: &[SessionLog], local_timezone_offset_secs: i32) -> Vec<DailySummary>`
+* **Cross-References**: Rule 5, Example 5.1 in `docs/requirements/unscreen.md`
+* **Preconditions**:
+  - Logs retrieved from `JsonStore::get_session_history()`.
+* **Postconditions**:
+  - Groups logs by local calendar date: `date_epoch_day = (started_at_epoch_secs as i64 + local_timezone_offset_secs as i64).div_euclid(86400)`.
+  - Sums elapsed minutes for sessions where `state == SessionState::Completed`.
+  - Counts total attempts (`Completed` + `Abandoned`).
+  - Returns sorted chronologically descending.
+
+---
+
+### Operation Contract 7: `SessionCoordinator::start_session(&mut self, preset: DurationPreset, now_millis: u64) -> Result<FocusSession, CoordinatorError>`
+* **Cross-References**: Rule 1 in `docs/requirements/unscreen.md`, `INV-04`, `INV-05`
+* **Preconditions**:
+  - `self.active_session.is_none()`. If `self.active_session.is_some()`, returns `Err(CoordinatorError::AlreadyActive)`.
+* **Postconditions**:
+  - Calls `FocusSession::start(preset, now_millis)`.
+  - Calls `self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs)?`.
+  - Calls `self.store.save_active(&session)`. If persistence fails, automatically rolls back by calling `self.platform.cancel_completion_alarm()` and returns `Err(CoordinatorError::Storage(e))`.
+  - Sets `self.active_session = Some(session.clone())`.
+  - Sets `self.completed_session = None`.
+  - Returns `Ok(session)`.
+
+---
+
+### Operation Contract 8: `SessionCoordinator::restore_on_launch(&mut self, current_epoch_secs: u64) -> Result<SessionRestoreResult, CoordinatorError>`
+* **Cross-References**: Rule 2 in `docs/requirements/unscreen.md`, `INV-05`
+* **Preconditions**:
+  - Invoked upon application launch or lifecycle resume (`onResume`).
+* **Postconditions**:
+  - Reads active snapshot via `self.store.load_active()?`.
+  - If `None`: preserves `self.completed_session` (does not reset if user is currently reviewing completion metrics) and returns `Ok(SessionRestoreResult::Idle)`.
+  - If `Some(session)`: evaluates `restore_result = session.reconcile_or_resume(current_epoch_secs)`.
+    - If `SessionRestoreResult::CompletedJustNow(log)`:
+      - Calls `self.platform.cancel_completion_alarm()`.
+      - Calls `self.platform.cancel_notification()`.
+      - Calls `self.store.append_log(&log)` and `self.store.clear_active()`.
+      - Sets `self.active_session = None`, `self.completed_session = Some(log.clone())`.
+      - Returns `Ok(SessionRestoreResult::CompletedJustNow(log))`.
+    - If `SessionRestoreResult::Resumed(active_session)`:
+      - Reschedules exact alarm via `self.platform.schedule_completion_alarm(active_session.id, active_session.target_end_epoch_secs)?` to ensure alarm registration is refreshed following device reboot or OS eviction.
+      - Sets `self.active_session = Some(active_session.clone())`.
+      - Returns `Ok(SessionRestoreResult::Resumed(active_session))`.
+
+---
+
+### Operation Contract 9: `SessionCoordinator::abandon(&mut self, current_epoch_secs: u64) -> Result<Option<SessionLog>, CoordinatorError>`
+* **Cross-References**: Rule 3 in `docs/requirements/unscreen.md`, `INV-01`, `INV-04`
+* **Preconditions**:
+  - Called upon operator confirmation in Gentle Friction modal.
+* **Postconditions**:
+  - If `self.active_session.is_none()`: returns `Ok(None)`.
+  - If `Some(session)`:
+    - Evaluates `log = session.abandon(current_epoch_secs)`.
+    - Calls `self.platform.cancel_completion_alarm()`.
+    - Calls `self.store.append_log(&log)` and `self.store.clear_active()`.
+    - Sets `self.active_session = None`.
+    - Returns `Ok(Some(log))`.
+
+---
+
+### Operation Contract 10: `SessionCoordinator::dismiss_completion(&mut self) -> Result<(), CoordinatorError>`
+* **Cross-References**: Rule 4 (Example 4.2) in `docs/requirements/unscreen.md`
+* **Preconditions**:
+  - User taps dismiss / return to preset picker on `CompletionView`.
+* **Postconditions**:
+  - Sets `self.completed_session = None`.
+  - Returns `Ok(())`.
