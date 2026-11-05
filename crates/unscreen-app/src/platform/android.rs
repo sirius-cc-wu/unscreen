@@ -8,13 +8,14 @@
 //! - Notification cancellation via NotificationManager
 //! - Storage resolution via Context.getFilesDir()
 
-#![cfg(target_os = "android")]
-
 use jni::objects::JObject;
 use jni::objects::JValue;
 use jni::JavaVM;
 use std::path::PathBuf;
 use unscreen_core::{PlatformError, PlatformServices, SessionId};
+
+/// Constant request code for completion alarm PendingIntent to ensure matching intent filters.
+const ALARM_REQUEST_CODE: i32 = 1001;
 
 /// Helper executing a closure with attached JNIEnv and the Android Activity/Context from ndk-context.
 fn with_env_and_context<F, R>(f: F) -> Result<R, PlatformError>
@@ -141,7 +142,7 @@ impl PlatformServices for AndroidPlatformServices {
                     "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
                     &[
                         JValue::Object(context),
-                        JValue::Int((session_id & 0x7fffffff) as i32),
+                        JValue::Int(ALARM_REQUEST_CODE),
                         JValue::Object(&intent),
                         JValue::Int(flags),
                     ],
@@ -204,6 +205,17 @@ impl PlatformServices for AndroidPlatformServices {
                 )
                 .map_err(|e| PlatformError::Alarm(format!("new Intent: {e}")))?;
 
+            let action_str = env
+                .new_string("com.unscreen.ACTION_SESSION_COMPLETED")
+                .map_err(|e| PlatformError::Alarm(format!("new action string: {e}")))?;
+            env.call_method(
+                &intent,
+                "setAction",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&action_str.into())],
+            )
+            .map_err(|e| PlatformError::Alarm(format!("setAction: {e}")))?;
+
             let flags = 0x08000000i32 | 0x04000000i32;
             let pending_intent_class = env
                 .find_class("android/app/PendingIntent")
@@ -216,7 +228,7 @@ impl PlatformServices for AndroidPlatformServices {
                     "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
                     &[
                         JValue::Object(context),
-                        JValue::Int(0),
+                        JValue::Int(ALARM_REQUEST_CODE),
                         JValue::Object(&intent),
                         JValue::Int(flags),
                     ],

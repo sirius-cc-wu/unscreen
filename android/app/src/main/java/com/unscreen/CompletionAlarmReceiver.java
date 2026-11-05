@@ -27,29 +27,22 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
         }
 
         PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-        PowerManager.WakeLock wakeLock = null;
         if (powerManager != null) {
-            wakeLock = powerManager.newWakeLock(
+            PowerManager.WakeLock wakeLock = powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
                 "unscreen:completion_alarm_wakelock"
             );
-            wakeLock.acquire(5000); // 5 seconds partial wake lock
+            wakeLock.acquire(5000); // 5 seconds partial wake lock (releases automatically)
         }
 
-        try {
-            // Trigger gentle completion vibration pattern
-            triggerVibration(context);
+        // Trigger gentle completion vibration pattern
+        triggerVibration(context);
 
-            // Play RingtoneManager notification chime
-            playNotificationSound(context);
+        // Play RingtoneManager notification chime
+        playNotificationSound(context);
 
-            // Post heads-up completion notification via NotificationChannel with IMPORTANCE_HIGH
-            postNotification(context);
-        } finally {
-            if (wakeLock != null && wakeLock.isHeld()) {
-                // WakeLock automatically releases after 5000ms timeout
-            }
-        }
+        // Post heads-up completion notification via NotificationChannel with IMPORTANCE_HIGH
+        postNotification(context);
     }
 
     private void triggerVibration(Context context) {

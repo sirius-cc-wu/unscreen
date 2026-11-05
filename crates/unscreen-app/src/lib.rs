@@ -84,7 +84,12 @@ pub fn App() -> Element {
     let mut current_route = use_signal(ViewRoute::default);
     let mut coordinator = use_signal(|| {
         let store = JsonStore::new(default_storage_dir()).expect("failed to initialize JsonStore");
-        let platform = Arc::new(DesktopMockPlatform::new());
+        #[cfg(target_os = "android")]
+        let platform: Arc<dyn unscreen_core::PlatformServices> =
+            Arc::new(crate::platform::android::AndroidPlatformServices::new());
+        #[cfg(not(target_os = "android"))]
+        let platform: Arc<dyn unscreen_core::PlatformServices> =
+            Arc::new(crate::platform::mock::DesktopMockPlatform::new());
         let mut coord = SessionCoordinator::new(store, platform);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
