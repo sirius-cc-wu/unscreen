@@ -106,7 +106,7 @@ impl JsonStore {
         }
 
         history.push(log.clone());
-        history.sort_by(|a, b| b.started_at_epoch_secs.cmp(&a.started_at_epoch_secs));
+        history.sort_by_key(|a| std::cmp::Reverse(a.started_at_epoch_secs));
 
         let bytes = serde_json::to_vec_pretty(&history)?;
         self.atomic_write(Self::SESSION_HISTORY_FILE, &bytes)
@@ -124,7 +124,7 @@ impl JsonStore {
                     return Ok(Vec::new());
                 }
                 let mut history: Vec<SessionLog> = serde_json::from_slice(&data)?;
-                history.sort_by(|a, b| b.started_at_epoch_secs.cmp(&a.started_at_epoch_secs));
+                history.sort_by_key(|a| std::cmp::Reverse(a.started_at_epoch_secs));
                 Ok(history)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
