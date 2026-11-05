@@ -1,0 +1,19 @@
+//! Pure Rust core domain logic and persistence engine for Unscreen Focus App.
+
+pub mod history;
+pub mod math;
+pub mod models;
+pub mod ports;
+pub mod storage;
+
+/// Semantic alias for `models` providing cross-specification compatibility.
+pub use models as session;
+
+// Direct re-exports of primary domain, storage, and port types
+pub use history::aggregate_daily_totals;
+pub use models::{
+    DailySummary, DurationPreset, FocusSession, SessionId, SessionLog, SessionRestoreResult,
+    SessionState, SessionTickResult,
+};
+pub use ports::{MockPlatformServices, PlatformError, PlatformServices};
+pub use storage::{JsonStore, StorageError};
