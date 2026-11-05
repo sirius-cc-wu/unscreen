@@ -21,6 +21,12 @@ use unscreen_core::JsonStore;
 
 /// Default storage directory for local durable JSON storage.
 pub fn default_storage_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(dir) = crate::platform::android::get_files_dir() {
+            return dir;
+        }
+    }
     if let Some(proj_dirs) = directories::ProjectDirs::from("com", "unscreen", "unscreen") {
         proj_dirs.data_local_dir().to_path_buf()
     } else {

@@ -1,0 +1,167 @@
+//! Slice S3: Automated host tests for Android manifest configuration and platform adapter.
+//!
+//! Validates:
+//! - AC-3.1: Manifest permission declarations & component registrations
+//! - AC-3.2: Manifest zero-network invariant (no INTERNET permission)
+//! - AC-3.3: Platform interface alarm scheduling & cancellation via MockPlatformServices
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use unscreen_app::coordinator::SessionCoordinator;
+use unscreen_app::platform::MockPlatformServices;
+use unscreen_core::{DurationPreset, JsonStore, PlatformServices};
+
+fn get_manifest_content() -> String {
+    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("parent of unscreen-app")
+        .parent()
+        .expect("parent of crates")
+        .join("android/app/src/main/AndroidManifest.xml");
+
+    assert!(
+        manifest_path.exists(),
+        "AndroidManifest.xml does not exist at {:?}",
+        manifest_path
+    );
+
+    fs::read_to_string(&manifest_path).expect("failed to read AndroidManifest.xml")
+}
+
+#[test]
+fn test_ac_3_1_manifest_permissions_and_components() {
+    let content = get_manifest_content();
+
+    // 1. Mandatory Permissions (ADR-001 INV-04)
+    assert!(
+        content.contains("android.permission.USE_EXACT_ALARM"),
+        "Manifest must declare android.permission.USE_EXACT_ALARM"
+    );
+
+    assert!(
+        content.contains("android.permission.SCHEDULE_EXACT_ALARM"),
+        "Manifest must declare android.permission.SCHEDULE_EXACT_ALARM"
+    );
+    assert!(
+        content.contains("android:maxSdkVersion=\"32\""),
+        "SCHEDULE_EXACT_ALARM must specify android:maxSdkVersion=\"32\""
+    );
+
+    assert!(
+        content.contains("android.permission.VIBRATE"),
+        "Manifest must declare android.permission.VIBRATE"
+    );
+
+    assert!(
+        content.contains("android.permission.WAKE_LOCK"),
+        "Manifest must declare android.permission.WAKE_LOCK"
+    );
+
+    assert!(
+        content.contains("android.permission.POST_NOTIFICATIONS"),
+        "Manifest must declare android.permission.POST_NOTIFICATIONS"
+    );
+
+    // 2. Component Registrations
+    assert!(
+        content.contains(".MainActivity") || content.contains("com.unscreen.MainActivity"),
+        "Manifest must register .MainActivity"
+    );
+    assert!(
+        content.contains("android.app.lib_name"),
+        "MainActivity must declare meta-data android.app.lib_name"
+    );
+    assert!(
+        content.contains("unscreen_app"),
+        "android.app.lib_name value must be unscreen_app"
+    );
+
+    assert!(
+        content.contains(".CompletionAlarmReceiver")
+            || content.contains("com.unscreen.CompletionAlarmReceiver"),
+        "Manifest must register .CompletionAlarmReceiver"
+    );
+    assert!(
+        content.contains("android:exported=\"false\""),
+        "CompletionAlarmReceiver must have android:exported=\"false\""
+    );
+}
+
+#[test]
+fn test_ac_3_2_manifest_zero_network_boundary() {
+    let content = get_manifest_content();
+
+    // Invariant INV-03: Zero Network Boundary
+    assert!(
+        !content.contains("android.permission.INTERNET"),
+        "Violation of ADR-001 INV-03: AndroidManifest.xml must strictly contain NO android.permission.INTERNET"
+    );
+    assert!(
+        !content.contains("ACCESS_NETWORK_STATE"),
+        "Violation of ADR-001 INV-03: AndroidManifest.xml must not contain ACCESS_NETWORK_STATE"
+    );
+    assert!(
+        !content.contains("ACCESS_WIFI_STATE"),
+        "Violation of ADR-001 INV-03: AndroidManifest.xml must not contain ACCESS_WIFI_STATE"
+    );
+}
+
+#[test]
+fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let store = JsonStore::new(temp_dir.path()).expect("json store");
+    let mock_platform = Arc::new(MockPlatformServices::new());
+    let mut coordinator = SessionCoordinator::new(store, mock_platform.clone());
+
+    // 1. Direct platform dispatch verification
+    let session_id = 123456789;
+    let target_epoch_secs = 10001800;
+    assert!(mock_platform
+        .schedule_completion_alarm(session_id, target_epoch_secs)
+        .is_ok());
+    {
+        let scheduled = mock_platform.scheduled_alarms.lock().unwrap();
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0], (session_id, target_epoch_secs));
+    }
+
+    assert!(mock_platform.cancel_completion_alarm().is_ok());
+    assert_eq!(*mock_platform.alarm_cancel_count.lock().unwrap(), 1);
+
+    assert!(mock_platform.trigger_haptic().is_ok());
+    assert_eq!(*mock_platform.haptic_count.lock().unwrap(), 1);
+
+    assert!(mock_platform.play_completion_sound().is_ok());
+    assert_eq!(*mock_platform.sound_count.lock().unwrap(), 1);
+
+    assert!(mock_platform.cancel_notification().is_ok());
+    assert_eq!(*mock_platform.notification_cancel_count.lock().unwrap(), 1);
+
+    // 2. Coordinator-driven lifecycle alarm dispatch verification
+    let start_now_millis = 1_000_000_000;
+    let start_now_secs = 1_000_000;
+    let session = coordinator
+        .start_session(DurationPreset::TwentyMinutes, start_now_millis)
+        .expect("start session");
+
+    // Check alarm was scheduled via coordinator
+    {
+        let scheduled = mock_platform.scheduled_alarms.lock().unwrap();
+        assert_eq!(scheduled.len(), 2);
+        assert_eq!(scheduled[1], (session.id, start_now_secs + 1200));
+    }
+
+    // Abandon cancels alarm
+    let _ = coordinator.abandon(start_now_secs + 300);
+    assert_eq!(*mock_platform.alarm_cancel_count.lock().unwrap(), 2);
+
+    // 3. Rollback on platform failure (INV-05)
+    mock_platform.set_fail_alarm(true);
+    let fail_result = coordinator.start_session(DurationPreset::TenMinutes, start_now_millis + 1000);
+    assert!(
+        fail_result.is_err(),
+        "Session start must fail if alarm scheduling fails (INV-05)"
+    );
+    assert!(coordinator.active_session().is_none());
+}
