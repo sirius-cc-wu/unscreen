@@ -2,7 +2,7 @@
 type: "Decision"
 title: "ADR-001: 2-Crate Lean Hexagonal Architecture for Cross-Platform Rust and Dioxus"
 description: "Decouple domain state and wall-clock timer logic into a pure Rust core, isolating Dioxus UI presentation and mobile platform lifecycle adapters (Android/iOS) into an application crate"
-status: "accepted"
+status: "accepted (partially superseded by ADR-002)"
 generated:
   by: "eg-think"
   at: "2026-11-05T23:12:30+08:00"
@@ -22,7 +22,7 @@ Mobile operating systems (Android Doze, iOS Background App Refresh) aggressively
 ## Decision Outcome
 * **Chosen Architecture**: **2-Crate Lean Hexagonal Workspace**:
   - `crates/unscreen-core`: Pure Rust library containing domain entities (`FocusSession`, `DurationPreset`, `SessionLog`, `DailySummary`), software monotonic clamping math, concrete atomic `JsonStore`, and the abstract `PlatformServices` port trait. Completely decoupled from Dioxus and Android NDK. 100% testable via standard `cargo test` in milliseconds on host machines.
-  - `crates/unscreen-app`: Single application crate containing Dioxus UI presentation views (`PresetPickerView`, `ActiveSessionView`, `CompletionView`, `HistoryView`, `FrictionDialog`), `SessionCoordinator`, desktop binary runner (`main.rs`), Android mobile entrypoint (`lib.rs` / `android_main` via `cdylib`), platform adapters (`src/platform/{android, mock}.rs`), and `Dioxus.toml`.
+  - `crates/unscreen-app`: Single application crate containing Dioxus UI presentation views (`PresetPickerView`, `ActiveSessionView`, `CompletionView`, `HistoryView`, `FrictionDialog`), `SessionCoordinator`, desktop binary runner (`main.rs`), Android mobile entrypoint (`lib.rs` exporting `pub extern "C" fn main()` for `dev.dioxus.main.WryActivity` via `cdylib`), platform adapters (`src/platform/{android, mock, desktop}.rs`), and `Dioxus.toml`.
 
 ## Binding Invariants
 These rules are binding across all implementations and cannot be violated by downstream Builders:
@@ -47,7 +47,7 @@ These rules are binding across all implementations and cannot be violated by dow
      - `android.permission.VIBRATE`
      - `android.permission.WAKE_LOCK`
      - `android.permission.POST_NOTIFICATIONS`
-   - `AndroidManifest.xml` must register `.MainActivity` (extending `NativeActivity` to manage foreground lifecycle) and `<receiver android:name=".CompletionAlarmReceiver" android:exported="false" />`.
+   - `AndroidManifest.xml` must register `.MainActivity` and `<receiver android:name=".CompletionAlarmReceiver" android:exported="false" />`. *(Note: ADR-002 supersedes the NativeActivity and android_main clauses of INV-04, replacing NativeActivity with dev.dioxus.main.WryActivity and exporting pub extern "C" fn main()).*
    - Background alarms must be caught by a dedicated native `CompletionAlarmReceiver.java` that acquires a temporary partial `WakeLock`, checks `MainActivity.IS_FOREGROUNDED` (suppressing background chimes if app is foregrounded), triggers haptics and audio chime, and posts a notification. On Android, the native receiver owns the alarm alert, avoiding double sensory triggers.
 5. `INV-05 (Crash Recovery & Single-Source Launch Reconciliation)`:
    - Starting a session must register the exact alarm first, and only commit active session snapshot upon alarm scheduling success.
