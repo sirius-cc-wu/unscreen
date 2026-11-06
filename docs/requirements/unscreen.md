@@ -115,6 +115,12 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
   - **Given** the local history database
   - **When** the device is completely offline or in Airplane mode
   - **Then** full read and write functionality remains operational without degradation.
+* **Example 5.3 (Human-Friendly Daily Bucket Formatting)**:
+  - **Given** daily summaries aggregated by local epoch day
+  - **When** the History view renders the daily bucket headers
+  - **Then** a bucket matching the local calendar date of the current day displays as `"Today"`
+  - **And** a bucket matching the preceding local calendar date displays as `"Yesterday"`
+  - **And** any bucket prior to yesterday displays as an ISO date string in `"YYYY-MM-DD"` format (e.g., `"2026-11-05"`).
 
 ---
 

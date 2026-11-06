@@ -26,6 +26,10 @@ tags: [contract, ddd, ssd, ubiquitous-language, unscreen]
 | `ActiveSessionSnapshot` | Durable snapshot of an in-flight session written to `active_session.json` upon start, used to recover state across process death or reboot. |
 | `SessionLog` | Immutable historical record appended to `session_history.json` upon session termination (`Completed` or `Abandoned`). |
 | `DailySummary` | Aggregated view of total focused minutes and attempt counts for a calendar date. |
+| `EpochDay` | Signed integer index (`i64`) of days elapsed relative to Unix Epoch (`1970-01-01 = 0`). Negative values denote days prior to 1970-01-01. |
+| `CivilDate` | Gregorian calendar triple `(year: i32, month: u32, day: u32)` with 1-based month and day. |
+| `CurrentEpochDay` | Caller-provided anchor `EpochDay` derived from active device wall-clock time and timezone offset via `epoch_secs_to_epoch_day`. |
+| `RelativeDateLabel` | Presentation bucket header formatted as `"Today"`, `"Yesterday"`, or ISO `"YYYY-MM-DD"`. |
 | `PlatformServices` | Port trait defining abstract hardware operations (exact alarms, haptics, audio chimes, and notifications). |
 | `JsonStore` | Concrete atomic storage engine in `unscreen-core` providing atomic reads/writes to local disk. |
 | `SessionCoordinator` | Application runtime coordinator in `unscreen-app` wiring UI views, domain core, storage, and platform adapters. |
@@ -112,6 +116,11 @@ pub struct DailySummary {
     pub total_completed_minutes: u32,
     pub total_attempts: u32,
 }
+
+// In unscreen-core::history (re-exported at crate root)
+pub fn epoch_secs_to_epoch_day(epoch_secs: u64, local_timezone_offset_secs: i32) -> i64;
+pub fn epoch_day_to_civil_date(epoch_day: i64) -> (i32, u32, u32);
+pub fn format_relative_epoch_day(date_epoch_day: i64, current_epoch_day: i64) -> String;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -419,3 +428,28 @@ sequenceDiagram
   - Calls `self.platform.cancel_notification()`.
   - Sets `self.completed_session = None`.
   - Returns `Ok(())`.
+
+---
+
+### Operation Contract 11: Local Epoch Day Derivation, Civil Date Conversion, and Relative Day Labeling
+* **Signatures**:
+  - `epoch_secs_to_epoch_day(epoch_secs: u64, local_timezone_offset_secs: i32) -> i64`
+  - `epoch_day_to_civil_date(epoch_day: i64) -> (i32, u32, u32)`
+  - `format_relative_epoch_day(date_epoch_day: i64, current_epoch_day: i64) -> String`
+* **Cross-References**: Rule 5 (Example 5.3) in `docs/requirements/unscreen.md`, `ADR-003` (`INV-01`, `INV-02`, `INV-03`)
+* **Preconditions**:
+  - `date_epoch_day`: Signed local calendar day index relative to Unix Epoch (`1970-01-01 = 0`, negative values represent dates prior to 1970-01-01).
+  - `current_epoch_day`: The current active day index derived via `epoch_secs_to_epoch_day(now_secs, local_timezone_offset_secs)`.
+* **Postconditions**:
+  - `epoch_secs_to_epoch_day(epoch_secs, local_timezone_offset_secs)`:
+    - Calculates signed local epoch seconds: `local_epoch_secs = epoch_secs as i64 + local_timezone_offset_secs as i64`.
+    - Evaluates Euclidean day bucket: `local_epoch_secs.div_euclid(86400)`.
+    - Serves as the single source of truth for both `aggregate_daily_totals` and caller current day derivation.
+  - `epoch_day_to_civil_date(epoch_day)`:
+    - Converts signed epoch day into proleptic Gregorian calendar date triple `(year: i32, month: u32, day: u32)` with 1-based month ($[1, 12]$) and day ($[1, 31]$) using Howard Hinnant's public-domain Euclidean civil calendar algorithm.
+    - Pure integer arithmetic, zero heap allocation, deterministic across leap years and century boundaries.
+  - `format_relative_epoch_day(date_epoch_day, current_epoch_day)`:
+    - If `date_epoch_day == current_epoch_day`: returns `"Today"`.
+    - If `date_epoch_day == current_epoch_day - 1`: returns `"Yesterday"`.
+    - If `date_epoch_day < current_epoch_day - 1` or `date_epoch_day > current_epoch_day`: calls `epoch_day_to_civil_date(date_epoch_day)` and formats as zero-padded ISO date string `format!("{year:04}-{month:02}-{day:02}")`.
+
