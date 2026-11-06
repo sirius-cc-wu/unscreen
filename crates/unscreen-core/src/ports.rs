@@ -17,6 +17,8 @@ pub enum PlatformError {
     Notification(String),
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
+    #[error("Storage resolution failed: {0}")]
+    Storage(String),
 }
 
 /// Abstract port interface for platform-specific hardware capabilities.

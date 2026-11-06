@@ -7,14 +7,14 @@ use unscreen_core::SessionState;
 #[component]
 pub fn HistoryView(on_back: EventHandler<()>) -> Element {
     let coordinator = use_context::<Signal<SessionCoordinator>>();
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let offset = coordinator.peek().local_timezone_offset_secs(now_secs);
     let summaries = use_signal(|| {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let offset = coordinator.read().local_timezone_offset_secs(now_secs);
         coordinator
-            .peek()
+            .read()
             .load_daily_summaries(offset)
             .unwrap_or_default()
     });

@@ -236,3 +236,78 @@ fn test_background_tick_suspension_preserves_active_session() {
     assert_eq!(coordinator.load_history().expect("history").len(), 1);
     assert!(coordinator.completed_session().is_some());
 }
+
+#[test]
+fn test_timezone_offset_affects_daily_summaries() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let mut coordinator = SessionCoordinator::new(store.clone(), platform.clone());
+
+    // Session 1: starts at epoch 1_000s (UTC day 0: 1000 / 86400 = 0), 10m preset (600s duration)
+    coordinator
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start session 1");
+    coordinator.tick(1600).expect("tick complete 1");
+    coordinator
+        .dismiss_completion()
+        .expect("dismiss completion 1");
+
+    // Session 2: starts at epoch 80_000s (UTC day 0: 80000 / 86400 = 0), 10m preset (600s duration)
+    coordinator
+        .start_session(DurationPreset::TenMinutes, 80_000_000)
+        .expect("start session 2");
+    coordinator.tick(80600).expect("tick complete 2");
+    coordinator
+        .dismiss_completion()
+        .expect("dismiss completion 2");
+
+    // 1. With UTC offset = 0, both sessions fall into the same UTC day bucket (day 0)
+    platform.set_utc_offset_secs(0);
+    let offset_utc = coordinator.local_timezone_offset_secs(0);
+    assert_eq!(offset_utc, 0);
+    let summaries_utc = coordinator
+        .load_daily_summaries(offset_utc)
+        .expect("load daily summaries UTC");
+    assert_eq!(summaries_utc.len(), 1);
+    assert_eq!(summaries_utc[0].date_epoch_day, 0);
+    assert_eq!(summaries_utc[0].total_attempts, 2);
+    assert_eq!(summaries_utc[0].total_completed_minutes, 20);
+
+    // 2. With positive non-zero UTC offset (+28800s, UTC+8):
+    // Session 1: local epoch = 1000 + 28800 = 29800 -> day 0 (29800 / 86400 = 0)
+    // Session 2: local epoch = 80000 + 28800 = 108800 -> day 1 (108800 / 86400 = 1)
+    // Completed sessions are partitioned into distinct local day buckets (Day 1 and Day 0)
+    platform.set_utc_offset_secs(28800);
+    let offset_plus_8 = coordinator.local_timezone_offset_secs(0);
+    assert_eq!(offset_plus_8, 28800);
+    let summaries_plus_8 = coordinator
+        .load_daily_summaries(offset_plus_8)
+        .expect("load daily summaries UTC+8");
+    assert_eq!(summaries_plus_8.len(), 2);
+    // Summaries are sorted chronologically descending by date_epoch_day
+    assert_eq!(summaries_plus_8[0].date_epoch_day, 1);
+    assert_eq!(summaries_plus_8[0].total_attempts, 1);
+    assert_eq!(summaries_plus_8[0].total_completed_minutes, 10);
+    assert_eq!(summaries_plus_8[1].date_epoch_day, 0);
+    assert_eq!(summaries_plus_8[1].total_attempts, 1);
+    assert_eq!(summaries_plus_8[1].total_completed_minutes, 10);
+
+    // 3. With negative non-zero UTC offset (-7200s, UTC-2):
+    // Session 1: local epoch = 1000 - 7200 = -6200 -> day -1 (-6200 div_euclid 86400 = -1)
+    // Session 2: local epoch = 80000 - 7200 = 72800 -> day 0 (72800 / 86400 = 0)
+    // Completed sessions are partitioned into distinct local day buckets (Day 0 and Day -1)
+    platform.set_utc_offset_secs(-7200);
+    let offset_minus_2 = coordinator.local_timezone_offset_secs(0);
+    assert_eq!(offset_minus_2, -7200);
+    let summaries_minus_2 = coordinator
+        .load_daily_summaries(offset_minus_2)
+        .expect("load daily summaries UTC-2");
+    assert_eq!(summaries_minus_2.len(), 2);
+    assert_eq!(summaries_minus_2[0].date_epoch_day, 0);
+    assert_eq!(summaries_minus_2[0].total_attempts, 1);
+    assert_eq!(summaries_minus_2[0].total_completed_minutes, 10);
+    assert_eq!(summaries_minus_2[1].date_epoch_day, -1);
+    assert_eq!(summaries_minus_2[1].total_attempts, 1);
+    assert_eq!(summaries_minus_2[1].total_completed_minutes, 10);
+}

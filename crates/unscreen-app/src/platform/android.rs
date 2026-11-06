@@ -87,22 +87,24 @@ fn get_or_init_context() -> Result<&'static (JavaVM, GlobalRef), AndroidJniError
         .map_err(|e| AndroidJniError::Init(format!("Failed to attach thread: {e}")))?;
 
     let raw_context = unsafe { JObject::from_raw(context_ptr) };
-    let app_context_val = jcall(&mut env, |e| {
-        e.call_method(
-            &raw_context,
-            "getApplicationContext",
-            "()Landroid/content/Context;",
-            &[],
-        )
-    })?;
-    let app_context_obj = app_context_val.l()?;
-    if app_context_obj.as_raw().is_null() {
-        return Err(AndroidJniError::Init(
-            "getApplicationContext returned null".into(),
-        ));
-    }
+    let global_ctx = env.with_local_frame(16, |local_env| {
+        let app_context_val = jcall(local_env, |e| {
+            e.call_method(
+                &raw_context,
+                "getApplicationContext",
+                "()Landroid/content/Context;",
+                &[],
+            )
+        })?;
+        let app_context_obj = app_context_val.l()?;
+        if app_context_obj.as_raw().is_null() {
+            return Err(AndroidJniError::Init(
+                "getApplicationContext returned null".into(),
+            ));
+        }
 
-    let global_ctx = jcall(&mut env, |e| e.new_global_ref(app_context_obj))?;
+        jcall(local_env, |e| e.new_global_ref(app_context_obj))
+    })?;
     drop(env);
     let _ = ANDROID_CTX.set((vm, global_ctx));
 
@@ -177,7 +179,7 @@ pub fn get_files_dir() -> Result<PathBuf, PlatformError> {
 
         Ok(PathBuf::from(path_str))
     })
-    .map_err(|e| PlatformError::Alarm(format!("get_files_dir: {e}")))
+    .map_err(|e| PlatformError::Storage(format!("get_files_dir: {e}")))
 }
 
 /// Android platform adapter implementing `PlatformServices`.
@@ -187,11 +189,6 @@ pub struct AndroidPlatformServices;
 impl AndroidPlatformServices {
     pub fn new() -> Self {
         Self
-    }
-
-    /// Queries whether the application is currently foregrounded.
-    pub fn is_foreground(&self) -> bool {
-        IS_FOREGROUND.load(Ordering::Acquire)
     }
 }
 
@@ -308,18 +305,18 @@ impl PlatformServices for AndroidPlatformServices {
                 })?
                 .l()?;
 
-                let _ = jcall(env, |e| {
+                jcall(env, |e| {
                     e.call_method(
                         &alarm_manager,
                         "cancel",
                         "(Landroid/app/PendingIntent;)V",
                         &[JValue::Object(&pending_intent)],
                     )
-                });
+                })?;
 
-                let _ = jcall(env, |e| {
+                jcall(env, |e| {
                     e.call_method(&pending_intent, "cancel", "()V", &[])
-                });
+                })?;
             }
 
             Ok(())
@@ -342,9 +339,9 @@ impl PlatformServices for AndroidPlatformServices {
             .l()?;
 
             if !vibrator.as_raw().is_null() {
-                let _ = jcall(env, |e| {
+                jcall(env, |e| {
                     e.call_method(&vibrator, "vibrate", "(J)V", &[JValue::Long(400)])
-                });
+                })?;
             }
 
             Ok(())
@@ -381,7 +378,7 @@ impl PlatformServices for AndroidPlatformServices {
                 .l()?;
 
                 if !ringtone.as_raw().is_null() {
-                    let _ = jcall(env, |e| e.call_method(&ringtone, "play", "()V", &[]));
+                    jcall(env, |e| e.call_method(&ringtone, "play", "()V", &[]))?;
                 }
             }
 
@@ -406,14 +403,14 @@ impl PlatformServices for AndroidPlatformServices {
 
             if !notification_manager.as_raw().is_null() {
                 // Cancel notification ID 1001 (matching CompletionAlarmReceiver.NOTIFICATION_ID)
-                let _ = jcall(env, |e| {
+                jcall(env, |e| {
                     e.call_method(
                         &notification_manager,
                         "cancel",
                         "(I)V",
                         &[JValue::Int(1001)],
                     )
-                });
+                })?;
             }
 
             Ok(())
@@ -422,7 +419,7 @@ impl PlatformServices for AndroidPlatformServices {
     }
 
     fn is_foreground(&self) -> bool {
-        self.is_foreground()
+        IS_FOREGROUND.load(Ordering::Acquire)
     }
 
     fn local_timezone_offset_secs(&self, epoch_secs: u64) -> i32 {
