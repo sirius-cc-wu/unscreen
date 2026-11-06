@@ -14,9 +14,10 @@ import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import androidx.core.app.NotificationManagerCompat;
 
 public class CompletionAlarmReceiver extends BroadcastReceiver {
-    public static final String CHANNEL_ID = "unscreen_completion_channel";
+    public static final String CHANNEL_ID = "unscreen_completion_channel_v2";
     public static final int NOTIFICATION_ID = 1001;
 
     @Override
@@ -35,14 +36,26 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
             wakeLock.acquire(5000); // 5 seconds partial wake lock (releases automatically)
         }
 
-        // Trigger gentle completion vibration pattern
-        triggerVibration(context);
+        NotificationManager notificationManager =
+            (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (notificationManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            notificationManager.deleteNotificationChannel("unscreen_completion_channel");
+        }
 
-        // Play RingtoneManager notification chime
-        playNotificationSound(context);
+        NotificationChannel registered = (notificationManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            ? notificationManager.getNotificationChannel(CHANNEL_ID)
+            : null;
+        boolean channelAudible = (registered == null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && registered.getImportance() >= NotificationManager.IMPORTANCE_DEFAULT));
 
-        // Post heads-up completion notification via NotificationChannel with IMPORTANCE_HIGH
-        postNotification(context);
+        if (NotificationManagerCompat.from(context).areNotificationsEnabled() && channelAudible) {
+            postNotification(context);
+        } else {
+            triggerVibration(context);
+            playNotificationSound(context);
+            if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                postNotification(context);
+            }
+        }
     }
 
     private void triggerVibration(Context context) {

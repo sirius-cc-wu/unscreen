@@ -53,7 +53,7 @@ pub fn App() -> Element {
             Arc::new(crate::platform::android::AndroidPlatformServices::new());
         #[cfg(not(target_os = "android"))]
         let platform: Arc<dyn unscreen_core::PlatformServices> =
-            Arc::new(crate::platform::mock::DesktopMockPlatform::new());
+            Arc::new(crate::platform::desktop::DesktopPlatformServices::new());
         let mut coord = SessionCoordinator::new(store, platform);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -63,6 +63,8 @@ pub fn App() -> Element {
         coord
     });
 
+    use_context_provider(|| coordinator);
+
     // 1Hz tick loop driving countdown and completion evaluation
     use_future(move || async move {
         loop {
@@ -71,9 +73,8 @@ pub fn App() -> Element {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let mut coord = coordinator.write();
-            if coord.active_session().is_some() {
-                let _ = coord.tick(now_secs);
+            if coordinator.peek().active_session().is_some() && coordinator.peek().is_foreground() {
+                let _ = coordinator.write().tick(now_secs);
             }
         }
     });
@@ -129,13 +130,9 @@ pub fn App() -> Element {
                 }
             }
             ViewRoute::History => {
-                let summaries = coord_read.load_daily_summaries(0).unwrap_or_default();
-                let history = coord_read.load_history().unwrap_or_default();
                 drop(coord_read);
                 rsx! {
                     HistoryView {
-                        summaries: summaries,
-                        history: history,
                         on_back: move |_| {
                             current_route.set(ViewRoute::PresetPicker);
                         },

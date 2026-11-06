@@ -74,7 +74,9 @@ fn get_or_init_context() -> Result<&'static (JavaVM, GlobalRef), AndroidJniError
     let context_ptr = ndk_ctx.context() as jni::sys::jobject;
 
     if vm_ptr.is_null() || context_ptr.is_null() {
-        return Err(AndroidJniError::Init("Android VM or context is null".into()));
+        return Err(AndroidJniError::Init(
+            "Android VM or context is null".into(),
+        ));
     }
 
     let vm = unsafe { JavaVM::from_raw(vm_ptr) }
@@ -119,9 +121,7 @@ where
         .attach_current_thread()
         .map_err(|e| AndroidJniError::Init(format!("Failed to attach thread: {e}")))?;
 
-    env.with_local_frame(32, |local_env| {
-        f(local_env, app_ctx.as_obj())
-    })
+    env.with_local_frame(32, |local_env| f(local_env, app_ctx.as_obj()))
 }
 
 /// Shared intent builder creating explicit Intent directed at `CompletionAlarmReceiver`.
@@ -140,10 +140,7 @@ fn build_alarm_intent<'local>(
             &intent,
             "setClassName",
             "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
-            &[
-                JValue::Object(context),
-                JValue::Object(&class_name.into()),
-            ],
+            &[JValue::Object(context), JValue::Object(&class_name.into())],
         )
     })?;
 
@@ -422,5 +419,28 @@ impl PlatformServices for AndroidPlatformServices {
             Ok(())
         })
         .map_err(|e| PlatformError::Notification(format!("cancel_notification: {e}")))
+    }
+
+    fn is_foreground(&self) -> bool {
+        self.is_foreground()
+    }
+
+    fn local_timezone_offset_secs(&self, epoch_secs: u64) -> i32 {
+        let offset_res = with_env_and_context(|env, _context| {
+            let tz_class = jcall(env, |e| e.find_class("java/util/TimeZone"))?;
+            let tz = jcall(env, |e| {
+                e.call_static_method(&tz_class, "getDefault", "()Ljava/util/TimeZone;", &[])
+            })?
+            .l()?;
+
+            let epoch_millis = (epoch_secs as i64).saturating_mul(1000);
+            let offset_millis = jcall(env, |e| {
+                e.call_method(&tz, "getOffset", "(J)I", &[JValue::Long(epoch_millis)])
+            })?
+            .i()?;
+
+            Ok(offset_millis / 1000)
+        });
+        offset_res.unwrap_or(0)
     }
 }

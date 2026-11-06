@@ -151,6 +151,8 @@ pub trait PlatformServices: Send + Sync {
     fn trigger_haptic(&self) -> Result<(), PlatformError>;
     fn play_completion_sound(&self) -> Result<(), PlatformError>;
     fn cancel_notification(&self) -> Result<(), PlatformError>;
+    fn is_foreground(&self) -> bool { true }
+    fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 { 0 }
 }
 
 pub struct JsonStore {
@@ -185,6 +187,8 @@ impl SessionCoordinator {
     pub fn tick(&mut self, current_epoch_secs: u64) -> Result<Option<SessionTickResult>, CoordinatorError>;
     pub fn abandon(&mut self, current_epoch_secs: u64) -> Result<Option<SessionLog>, CoordinatorError>;
     pub fn restore_on_launch(&mut self, current_epoch_secs: u64) -> Result<SessionRestoreResult, CoordinatorError>;
+    pub fn is_foreground(&self) -> bool;
+    pub fn local_timezone_offset_secs(&self, epoch_secs: u64) -> i32;
     pub fn active_session(&self) -> Option<&FocusSession>;
     pub fn completed_session(&self) -> Option<&SessionLog>;
     pub fn load_history(&self) -> Result<Vec<SessionLog>, CoordinatorError>;
@@ -214,6 +218,7 @@ sequenceDiagram
     App->>Core: FocusSession::start(preset, now_millis)
     Core-->>App: FocusSession (Active, target_end)
     App->>Storage: save_active(&session)
+    App->>Port: cancel_notification()
     App-->>User: Render ActiveSessionView
 
     alt Screen Off & Sleeping -> Alarm Fires
@@ -234,13 +239,16 @@ sequenceDiagram
             Core-->>App: SessionRestoreResult::CompletedJustNow(log)
             App->>Storage: append_log(&log)
             App->>Storage: clear_active()
-            App->>Port: cancel_notification()
             App-->>User: Render CompletionView
         else Still In Flight
             Core-->>App: SessionRestoreResult::Resumed(session)
             App->>Port: schedule_completion_alarm(session.id, target_end)
             App-->>User: Render ActiveSessionView
         end
+    else User Dismisses Completion View
+        User->>App: dismiss_completion()
+        App->>Port: cancel_notification()
+        App-->>User: Return to PresetPickerView
     else User Triggers Exit (Gentle Friction)
         User->>App: User requests exit (Back gesture / Quit)
         App-->>User: Display FrictionDialog (in UI)
@@ -322,6 +330,7 @@ sequenceDiagram
 * **Preconditions**:
   - Called periodically by the UI tick loop (1Hz).
 * **Postconditions**:
+  - If `!self.platform.is_foreground()`: returns `Ok(None)` immediately without mutating session state or clearing `active_session.json` on disk (B-02 background suspension).
   - If `self.active_session` is `None`: returns `Ok(None)`.
   - If `Some(mut session)`:
     - Evaluates `result = session.evaluate_tick(current_epoch_secs)`.
@@ -330,7 +339,6 @@ sequenceDiagram
       - Returns `Ok(Some(result))`.
     - If `SessionTickResult::Completed(log)`:
       - Calls `self.platform.cancel_completion_alarm()`.
-      - Calls `self.platform.cancel_notification()`.
       - **Stale Resume Rule**:
         - If `current_epoch_secs <= log.ended_at_epoch_secs + 2`: live foreground completion; dispatches `self.platform.trigger_haptic()` and `self.platform.play_completion_sound()` (errors logged as warnings).
         - Else: unfreezing tick $>2\text{s}$ after expiration; sensory alert is suppressed (handled by native alarm receiver while sleeping).
@@ -361,6 +369,7 @@ sequenceDiagram
   - Calls `FocusSession::start(preset, now_millis)`.
   - Calls `self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs)?`.
   - Calls `self.store.save_active(&session)`. If persistence fails, automatically rolls back by calling `self.platform.cancel_completion_alarm()` and returns `Err(CoordinatorError::Storage(e))`.
+  - Calls `self.platform.cancel_notification()`.
   - Sets `self.active_session = Some(session.clone())`.
   - Sets `self.completed_session = None`.
   - Returns `Ok(session)`.
@@ -377,7 +386,6 @@ sequenceDiagram
   - If `Some(session)`: evaluates `restore_result = session.reconcile_or_resume(current_epoch_secs)`.
     - If `SessionRestoreResult::CompletedJustNow(log)`:
       - Calls `self.platform.cancel_completion_alarm()`.
-      - Calls `self.platform.cancel_notification()`.
       - Calls `self.store.append_log(&log)` and `self.store.clear_active()`.
       - Sets `self.active_session = None`, `self.completed_session = Some(log.clone())`.
       - Returns `Ok(SessionRestoreResult::CompletedJustNow(log))`.
@@ -408,5 +416,6 @@ sequenceDiagram
 * **Preconditions**:
   - User taps dismiss / return to preset picker on `CompletionView`.
 * **Postconditions**:
+  - Calls `self.platform.cancel_notification()`.
   - Sets `self.completed_session = None`.
   - Returns `Ok(())`.

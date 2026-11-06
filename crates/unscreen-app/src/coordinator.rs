@@ -62,6 +62,9 @@ impl SessionCoordinator {
             return Err(CoordinatorError::Storage(e));
         }
 
+        // Cancel notification after validation, alarm scheduling, and snapshot commit succeed
+        let _ = self.platform.cancel_notification();
+
         self.active_session = Some(session.clone());
         self.completed_session = None;
         Ok(session)
@@ -75,6 +78,11 @@ impl SessionCoordinator {
         &mut self,
         current_epoch_secs: u64,
     ) -> Result<Option<SessionTickResult>, CoordinatorError> {
+        // B-02: Suspend state mutation while backgrounded to preserve active snapshot on disk.
+        if !self.platform.is_foreground() {
+            return Ok(None);
+        }
+
         let mut session = match self.active_session.take() {
             Some(s) => s,
             None => return Ok(None),
@@ -89,7 +97,6 @@ impl SessionCoordinator {
             }
             SessionTickResult::Completed(log) => {
                 let _ = self.platform.cancel_completion_alarm();
-                let _ = self.platform.cancel_notification();
 
                 // Stale Resume Rule: <= 2s triggers sensory cues; > 2s suppresses them
                 if current_epoch_secs <= log.ended_at_epoch_secs + 2 {
@@ -140,7 +147,6 @@ impl SessionCoordinator {
         match snapshot.reconcile_or_resume(current_epoch_secs) {
             SessionRestoreResult::CompletedJustNow(log) => {
                 let _ = self.platform.cancel_completion_alarm();
-                let _ = self.platform.cancel_notification();
                 self.store.append_log(&log)?;
                 self.store.clear_active()?;
                 self.active_session = None;
@@ -160,6 +166,16 @@ impl SessionCoordinator {
                 Ok(SessionRestoreResult::Idle)
             }
         }
+    }
+
+    /// Queries whether the underlying platform is currently foregrounded.
+    pub fn is_foreground(&self) -> bool {
+        self.platform.is_foreground()
+    }
+
+    /// Queries the local timezone offset in seconds for the given epoch.
+    pub fn local_timezone_offset_secs(&self, epoch_secs: u64) -> i32 {
+        self.platform.local_timezone_offset_secs(epoch_secs)
     }
 
     /// Returns a reference to the active session, if any.
@@ -190,6 +206,7 @@ impl SessionCoordinator {
 
     /// Operation Contract 10: Clears the completed session reference upon user dismissal.
     pub fn dismiss_completion(&mut self) -> Result<(), CoordinatorError> {
+        let _ = self.platform.cancel_notification();
         self.completed_session = None;
         Ok(())
     }

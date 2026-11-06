@@ -26,6 +26,7 @@ fn test_ac_2_2_start_tick_restore_complete_idempotent() {
     let alarms = platform.scheduled_alarms.lock().unwrap().clone();
     assert_eq!(alarms.len(), 1);
     assert_eq!(alarms[0], (1_000_000, 2200));
+    assert_eq!(*platform.notification_cancel_count.lock().unwrap(), 1);
 
     // Concurrency check: starting another session while active returns AlreadyActive
     let err = coordinator.start_session(DurationPreset::TenMinutes, 1_000_000);
@@ -52,8 +53,9 @@ fn test_ac_2_2_start_tick_restore_complete_idempotent() {
         other => panic!("expected resumed session, got {:?}", other),
     }
 
-    // Alarm should have been re-registered upon launch restore
+    // Alarm should have been re-registered upon launch restore, but notification is NOT cancelled
     assert_eq!(platform.scheduled_alarms.lock().unwrap().len(), 2);
+    assert_eq!(*platform.notification_cancel_count.lock().unwrap(), 1);
 
     // 4. Tick to completion at epoch 2200s (foreground completion)
     let comp_tick = restarted_coordinator.tick(2200).expect("completion tick");
@@ -70,11 +72,17 @@ fn test_ac_2_2_start_tick_restore_complete_idempotent() {
     assert!(restarted_coordinator.active_session().is_none());
     assert!(restarted_coordinator.completed_session().is_some());
 
-    // Sensory cues fired because live tick was at 2200 <= 2200 + 2
+    // Sensory cues fired because live tick was at 2200 <= 2200 + 2; notification remains untouched
     assert_eq!(*platform.haptic_count.lock().unwrap(), 1);
     assert_eq!(*platform.sound_count.lock().unwrap(), 1);
     assert_eq!(*platform.alarm_cancel_count.lock().unwrap(), 1);
     assert_eq!(*platform.notification_cancel_count.lock().unwrap(), 1);
+
+    // Dismiss completion explicitly cancels notification
+    restarted_coordinator
+        .dismiss_completion()
+        .expect("dismiss completion");
+    assert_eq!(*platform.notification_cancel_count.lock().unwrap(), 2);
 
     // 5. Verify history and idempotency
     let history = restarted_coordinator.load_history().expect("history");
@@ -178,4 +186,53 @@ fn test_ac_2_4_gentle_friction_quit_lifecycle() {
     let history = coord.load_history().expect("history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].state, SessionState::Abandoned);
+}
+
+#[test]
+fn test_background_tick_suspension_preserves_active_session() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+
+    let mut coordinator = SessionCoordinator::new(store.clone(), platform.clone());
+    coordinator
+        .start_session(DurationPreset::TwentyMinutes, 1_000_000)
+        .expect("start session");
+
+    // Session is active on disk and in memory
+    assert!(store.load_active().expect("load active").is_some());
+    assert!(coordinator.active_session().is_some());
+
+    // Transition to background
+    platform.set_foreground(false);
+    assert!(!coordinator.is_foreground());
+
+    // Tick past expiration while backgrounded (epoch 3000 > target 2200)
+    let tick_res = coordinator.tick(3000).expect("background tick");
+    assert_eq!(tick_res, None);
+
+    // B-02: active_session.json is preserved on disk!
+    let active_disk = store.load_active().expect("load active");
+    assert!(active_disk.is_some());
+    assert_eq!(active_disk.unwrap().id, 1_000_000);
+
+    // No live sensory cues fired in background
+    assert_eq!(*platform.haptic_count.lock().unwrap(), 0);
+    assert_eq!(*platform.sound_count.lock().unwrap(), 0);
+
+    // History is still empty
+    assert!(coordinator.load_history().expect("history").is_empty());
+
+    // Foreground return
+    platform.set_foreground(true);
+    assert!(coordinator.is_foreground());
+
+    // First foreground tick reconciles completion
+    let fg_tick = coordinator.tick(3001).expect("foreground tick");
+    assert!(matches!(fg_tick, Some(SessionTickResult::Completed(_))));
+
+    // Active session removed from disk, added to history
+    assert!(store.load_active().expect("load active").is_none());
+    assert_eq!(coordinator.load_history().expect("history").len(), 1);
+    assert!(coordinator.completed_session().is_some());
 }

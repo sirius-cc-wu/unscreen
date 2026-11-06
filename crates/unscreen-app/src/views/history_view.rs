@@ -1,14 +1,28 @@
 //! Focus history view displaying aggregated daily metrics and past sessions.
 
+use crate::coordinator::SessionCoordinator;
 use dioxus::prelude::*;
-use unscreen_core::{DailySummary, SessionLog, SessionState};
+use unscreen_core::SessionState;
 
 #[component]
-pub fn HistoryView(
-    summaries: Vec<DailySummary>,
-    history: Vec<SessionLog>,
-    on_back: EventHandler<()>,
-) -> Element {
+pub fn HistoryView(on_back: EventHandler<()>) -> Element {
+    let coordinator = use_context::<Signal<SessionCoordinator>>();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let offset = coordinator.peek().local_timezone_offset_secs(now_secs);
+    let summaries = use_signal(|| {
+        coordinator
+            .peek()
+            .load_daily_summaries(offset)
+            .unwrap_or_default()
+    });
+    let history = use_signal(|| coordinator.peek().load_history().unwrap_or_default());
+
+    let summaries_read = summaries.read();
+    let history_read = history.read();
+
     rsx! {
         div {
             style: "min-height: 100vh; background-color: #000000; color: #ffffff; display: flex; flex-direction: column; padding: 32px 24px; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;",
@@ -31,7 +45,7 @@ pub fn HistoryView(
             // Daily Summaries
             div {
                 style: "flex: 1; overflow-y: auto;",
-                if summaries.is_empty() {
+                if summaries_read.is_empty() {
                     div {
                         style: "text-align: center; color: #555555; margin-top: 64px; font-size: 0.95rem;",
                         "No focus sessions yet."
@@ -39,7 +53,7 @@ pub fn HistoryView(
                 } else {
                     div {
                         style: "display: flex; flex-direction: column; gap: 16px;",
-                        for summary in &summaries {
+                        for summary in summaries_read.iter() {
                             div {
                                 key: "{summary.date_epoch_day}",
                                 style: "background-color: #111111; border: 1px solid #222222; border-radius: 12px; padding: 16px;",
@@ -71,7 +85,7 @@ pub fn HistoryView(
                         }
                         div {
                             style: "display: flex; flex-direction: column; gap: 8px;",
-                            for log in &history {
+                            for log in history_read.iter() {
                                 div {
                                     key: "{log.id}",
                                     style: "display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #141414; font-size: 0.85rem;",

@@ -1,7 +1,8 @@
 //! Abstract platform services port for hardware-level operations (alarms, haptics, sounds).
 
 use crate::models::SessionId;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Platform error types encountered during system interactions.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -38,10 +39,20 @@ pub trait PlatformServices: Send + Sync {
 
     /// Cancels active completion notifications.
     fn cancel_notification(&self) -> Result<(), PlatformError>;
+
+    /// Queries whether the application is currently foregrounded (default true).
+    fn is_foreground(&self) -> bool {
+        true
+    }
+
+    /// Queries the local timezone offset from UTC in seconds at the specified epoch (default 0).
+    fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 {
+        0
+    }
 }
 
 /// In-memory mock implementation of `PlatformServices` for host testing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MockPlatformServices {
     pub scheduled_alarms: Mutex<Vec<(SessionId, u64)>>,
     pub alarm_cancel_count: Mutex<usize>,
@@ -49,6 +60,23 @@ pub struct MockPlatformServices {
     pub sound_count: Mutex<usize>,
     pub notification_cancel_count: Mutex<usize>,
     pub fail_alarm: Mutex<bool>,
+    pub foreground: Arc<AtomicBool>,
+    pub utc_offset_secs: Arc<AtomicI32>,
+}
+
+impl Default for MockPlatformServices {
+    fn default() -> Self {
+        Self {
+            scheduled_alarms: Mutex::new(Vec::new()),
+            alarm_cancel_count: Mutex::new(0),
+            haptic_count: Mutex::new(0),
+            sound_count: Mutex::new(0),
+            notification_cancel_count: Mutex::new(0),
+            fail_alarm: Mutex::new(false),
+            foreground: Arc::new(AtomicBool::new(true)),
+            utc_offset_secs: Arc::new(AtomicI32::new(0)),
+        }
+    }
 }
 
 impl MockPlatformServices {
@@ -58,6 +86,14 @@ impl MockPlatformServices {
 
     pub fn set_fail_alarm(&self, fail: bool) {
         *self.fail_alarm.lock().unwrap() = fail;
+    }
+
+    pub fn set_foreground(&self, val: bool) {
+        self.foreground.store(val, Ordering::Release);
+    }
+
+    pub fn set_utc_offset_secs(&self, offset: i32) {
+        self.utc_offset_secs.store(offset, Ordering::Release);
     }
 }
 
@@ -95,5 +131,13 @@ impl PlatformServices for MockPlatformServices {
     fn cancel_notification(&self) -> Result<(), PlatformError> {
         *self.notification_cancel_count.lock().unwrap() += 1;
         Ok(())
+    }
+
+    fn is_foreground(&self) -> bool {
+        self.foreground.load(Ordering::Acquire)
+    }
+
+    fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 {
+        self.utc_offset_secs.load(Ordering::Acquire)
     }
 }
