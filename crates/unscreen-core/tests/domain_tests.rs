@@ -1,7 +1,8 @@
 //! Domain models and monotonic countdown math integration tests for unscreen-core.
 
 use unscreen_core::{
-    aggregate_daily_totals, DailySummary, DurationPreset, FocusSession, SessionLog,
+    aggregate_daily_totals, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
+    format_relative_epoch_day, DailySummary, DurationPreset, FocusSession, SessionLog,
     SessionRestoreResult, SessionState, SessionTickResult,
 };
 
@@ -244,4 +245,40 @@ fn test_all_presets_configuration() {
     assert_eq!(DurationPreset::OneHundredTwentyMinutes.as_str(), "120m");
 
     assert_eq!(DurationPreset::ALL.len(), 7);
+}
+
+/// Tests for Howard Hinnant's civil calendar algorithm, epoch day conversion, and relative date formatting.
+#[test]
+fn test_civil_calendar_and_relative_date_formatting() {
+    // AC-1.1: epoch_day = 0 -> (1970, 1, 1)
+    assert_eq!(epoch_day_to_civil_date(0), (1970, 1, 1));
+
+    // AC-1.2: epoch_day = 20764 -> (2026, 11, 7)
+    assert_eq!(epoch_day_to_civil_date(20764), (2026, 11, 7));
+
+    // AC-1.3: epoch_day = -1 -> (1969, 12, 31)
+    assert_eq!(epoch_day_to_civil_date(-1), (1969, 12, 31));
+
+    // AC-1.4: Leap and century non-leap boundaries
+    assert_eq!(epoch_day_to_civil_date(11015), (2000, 2, 28));
+    assert_eq!(epoch_day_to_civil_date(11016), (2000, 2, 29)); // leap day
+    assert_eq!(epoch_day_to_civil_date(11017), (2000, 3, 1));
+    assert_eq!(epoch_day_to_civil_date(47540), (2100, 2, 28));
+    assert_eq!(epoch_day_to_civil_date(47541), (2100, 3, 1)); // century non-leap
+
+    // AC-1.5: Relative format Today
+    assert_eq!(format_relative_epoch_day(20764, 20764), "Today");
+
+    // AC-1.6: Relative format Yesterday
+    assert_eq!(format_relative_epoch_day(20763, 20764), "Yesterday");
+
+    // AC-1.7: Relative format past ISO date (current - 2)
+    assert_eq!(format_relative_epoch_day(20762, 20764), "2026-11-05");
+
+    // AC-1.8: Relative format future ISO date (current + 1)
+    assert_eq!(format_relative_epoch_day(20765, 20764), "2026-11-08");
+
+    // AC-1.9: epoch_secs_to_epoch_day with UTC+8 offset (+28800)
+    assert_eq!(epoch_secs_to_epoch_day(1000, 28800), 0);
+    assert_eq!(epoch_secs_to_epoch_day(80000, 28800), 1);
 }

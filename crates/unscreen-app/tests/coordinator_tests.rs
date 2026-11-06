@@ -311,3 +311,62 @@ fn test_timezone_offset_affects_daily_summaries() {
     assert_eq!(summaries_minus_2[1].total_attempts, 1);
     assert_eq!(summaries_minus_2[1].total_completed_minutes, 10);
 }
+
+#[test]
+fn test_daily_summaries_relative_date_formatting() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let mut coordinator = SessionCoordinator::new(store.clone(), platform.clone());
+
+    // Setup completed sessions across Day 0, Day -1, Day -2 using negative UTC offset (-172800 = -2 days)
+    // Session on Day -2 (started at 1000s UTC -> local epoch: 1000 - 172800 = -171800 -> day -2)
+    coordinator
+        .start_session(DurationPreset::TenMinutes, 1000 * 1000)
+        .expect("start session day -2");
+    coordinator.tick(1600).expect("complete session day -2");
+    coordinator
+        .dismiss_completion()
+        .expect("dismiss session day -2");
+
+    // Session on Day -1 (started at 87400s UTC -> local epoch: 87400 - 172800 = -85400 -> day -1)
+    coordinator
+        .start_session(DurationPreset::TenMinutes, 87400 * 1000)
+        .expect("start session day -1");
+    coordinator.tick(88000).expect("complete session day -1");
+    coordinator
+        .dismiss_completion()
+        .expect("dismiss session day -1");
+
+    // Session on Day 0 (started at 173800s UTC -> local epoch: 173800 - 172800 = 1000 -> day 0)
+    coordinator
+        .start_session(DurationPreset::TenMinutes, 173800 * 1000)
+        .expect("start session day 0");
+    coordinator.tick(174400).expect("complete session day 0");
+    coordinator
+        .dismiss_completion()
+        .expect("dismiss session day 0");
+
+    let offset = -172800;
+    platform.set_utc_offset_secs(offset);
+    let current_offset = coordinator.local_timezone_offset_secs(173800);
+    assert_eq!(current_offset, offset);
+
+    let current_epoch_day = unscreen_core::epoch_secs_to_epoch_day(173800, current_offset);
+    assert_eq!(current_epoch_day, 0);
+
+    let summaries = coordinator
+        .load_daily_summaries(current_offset)
+        .expect("load daily summaries");
+    assert_eq!(summaries.len(), 3);
+    assert_eq!(summaries[0].date_epoch_day, 0);
+    assert_eq!(summaries[1].date_epoch_day, -1);
+    assert_eq!(summaries[2].date_epoch_day, -2);
+
+    let labels: Vec<String> = summaries
+        .iter()
+        .map(|s| unscreen_core::format_relative_epoch_day(s.date_epoch_day, current_epoch_day))
+        .collect();
+
+    assert_eq!(labels, vec!["Today", "Yesterday", "1969-12-30"]);
+}

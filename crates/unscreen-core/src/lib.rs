@@ -10,7 +10,10 @@ pub mod storage;
 pub use models as session;
 
 // Direct re-exports of primary domain, storage, and port types
-pub use history::aggregate_daily_totals;
+pub use history::{
+    aggregate_daily_totals, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
+    format_relative_epoch_day,
+};
 pub use models::{
     DailySummary, DurationPreset, FocusSession, SessionId, SessionLog, SessionRestoreResult,
     SessionState, SessionTickResult,

@@ -3,6 +3,41 @@
 use crate::models::{DailySummary, SessionLog, SessionState};
 use std::collections::BTreeMap;
 
+/// Converts Unix epoch seconds and local timezone offset in seconds to a signed Euclidean epoch day.
+pub fn epoch_secs_to_epoch_day(epoch_secs: u64, local_timezone_offset_secs: i32) -> i64 {
+    let local_epoch_secs = epoch_secs as i64 + local_timezone_offset_secs as i64;
+    local_epoch_secs.div_euclid(86400)
+}
+
+/// Converts a signed Euclidean epoch day into a Gregorian calendar date triple `(year, month, day)`.
+/// Month and day are 1-based. Uses Howard Hinnant's Euclidean civil algorithm.
+pub fn epoch_day_to_civil_date(epoch_day: i64) -> (i32, u32, u32) {
+    let z = epoch_day + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (if m <= 2 { y + 1 } else { y }) as i32;
+    (year, m, d)
+}
+
+/// Formats a signed Euclidean epoch day relative to a given `current_epoch_day`.
+/// Returns "Today", "Yesterday", or "YYYY-MM-DD".
+pub fn format_relative_epoch_day(date_epoch_day: i64, current_epoch_day: i64) -> String {
+    if date_epoch_day == current_epoch_day {
+        "Today".to_string()
+    } else if date_epoch_day == current_epoch_day - 1 {
+        "Yesterday".to_string()
+    } else {
+        let (year, month, day) = epoch_day_to_civil_date(date_epoch_day);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
 /// Operation Contract 6: Aggregates historical session logs into daily summaries.
 ///
 /// Uses Euclidean division (`div_euclid(86400)`) with `local_timezone_offset_secs` to map
@@ -16,8 +51,8 @@ pub fn aggregate_daily_totals(
     let mut day_map: BTreeMap<i64, (u32, u32)> = BTreeMap::new();
 
     for log in logs {
-        let local_epoch_secs = log.started_at_epoch_secs as i64 + local_timezone_offset_secs as i64;
-        let date_epoch_day = local_epoch_secs.div_euclid(86400);
+        let date_epoch_day =
+            epoch_secs_to_epoch_day(log.started_at_epoch_secs, local_timezone_offset_secs);
 
         let entry = day_map.entry(date_epoch_day).or_insert((0, 0));
 
