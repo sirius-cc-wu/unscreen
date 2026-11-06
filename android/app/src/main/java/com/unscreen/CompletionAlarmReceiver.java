@@ -134,7 +134,7 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
                 builder = new android.app.Notification.Builder(context);
             }
 
-            builder.setSmallIcon(android.R.drawable.ic_dialog_info)
+            builder.setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Focus Session Complete")
                 .setContentText("Well done! Your focus session has concluded.")
                 .setContentIntent(contentPendingIntent)
