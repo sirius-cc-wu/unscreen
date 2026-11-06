@@ -1,6 +1,8 @@
-# Unscreen
-
-> **Focus timer app with zero distractions, zero gamification, zero network access, and pure offline privacy.**
+<div align="center">
+  <img src="assets/icon.svg" width="96" height="96" alt="Unscreen Icon" />
+  <h1>Unscreen</h1>
+  <p><strong>Focus timer app with zero distractions, zero gamification, zero network access, and pure offline privacy.</strong></p>
+</div>
 
 Inspired by Forest's simplicity, but strictly:
 - **NO Gamification**: No virtual trees, coins, levels, or streaks.
