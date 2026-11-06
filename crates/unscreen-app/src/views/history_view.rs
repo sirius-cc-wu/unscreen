@@ -7,20 +7,23 @@ use unscreen_core::SessionState;
 #[component]
 pub fn HistoryView(on_back: EventHandler<()>) -> Element {
     let coordinator = use_context::<Signal<SessionCoordinator>>();
-    let summaries = use_signal(|| {
+    let snapshot = use_signal(|| {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let offset = coordinator.read().local_timezone_offset_secs(now_secs);
-        coordinator
+        let current_day = unscreen_core::epoch_secs_to_epoch_day(now_secs, offset);
+        let sums = coordinator
             .read()
             .load_daily_summaries(offset)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (current_day, sums)
     });
     let history = use_signal(|| coordinator.peek().load_history().unwrap_or_default());
 
-    let summaries_read = summaries.read();
+    let snapshot_read = snapshot.read();
+    let (current_epoch_day, summaries_read) = (*snapshot_read).clone();
     let history_read = history.read();
 
     rsx! {
@@ -61,7 +64,7 @@ pub fn HistoryView(on_back: EventHandler<()>) -> Element {
                                     style: "display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px;",
                                     span {
                                         style: "font-size: 0.85rem; color: #888888;",
-                                        "Day {summary.date_epoch_day}"
+                                        "{unscreen_core::format_relative_epoch_day(summary.date_epoch_day, current_epoch_day)}"
                                     }
                                     span {
                                         style: "font-size: 1.25rem; font-weight: 600; color: #ffffff;",
