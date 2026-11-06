@@ -1,70 +1,186 @@
 //! Android platform adapter utilizing JNI to interact with Android system services.
 //!
 //! Enforces:
-//! - ADR-001 INV-04 (Alarm Port, Permissions & Sensory Isolation)
+//! - ADR-001 & ADR-002 INV-04 (Alarm Port, Permissions & Sensory Isolation)
 //! - AlarmManager.setExactAndAllowWhileIdle with PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
 //! - Non-jarring haptics via Vibrator
 //! - Ringtone chime via RingtoneManager
 //! - Notification cancellation via NotificationManager
 //! - Storage resolution via Context.getFilesDir()
+//! - Safe single-operation JNI discipline with fail-closed exception handling
+//! - Process-wide OnceLock JavaVM and Application Context caching
 
-use jni::objects::JObject;
-use jni::objects::JValue;
+use jni::objects::{GlobalRef, JObject, JValue};
 use jni::JavaVM;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use unscreen_core::{PlatformError, PlatformServices, SessionId};
 
 /// Constant request code for completion alarm PendingIntent to ensure matching intent filters.
 const ALARM_REQUEST_CODE: i32 = 1001;
 
-/// Helper executing a closure with attached JNIEnv and the Android Activity/Context from ndk-context.
-fn with_env_and_context<F, R>(f: F) -> Result<R, PlatformError>
+/// Process-wide foreground lifecycle tracker synchronized via JNI hook.
+static IS_FOREGROUND: AtomicBool = AtomicBool::new(true);
+
+/// Process-wide cache for JavaVM and Application Context GlobalRef.
+static ANDROID_CTX: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+
+/// Internal error wrapper for Android JNI operations.
+#[derive(Debug, thiserror::Error)]
+pub enum AndroidJniError {
+    #[error("JNI call failed: {0}")]
+    Jni(#[from] jni::errors::Error),
+    #[error("Java exception was thrown during execution")]
+    JavaException,
+    #[error("Context or VM initialization failed: {0}")]
+    Init(String),
+}
+
+/// JNI native hook called from `MainActivity.onResume()` and `MainActivity.onPause()`.
+#[no_mangle]
+pub extern "system" fn Java_com_unscreen_MainActivity_nativeSetForeground(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+    foreground: jni::sys::jboolean,
+) {
+    IS_FOREGROUND.store(foreground != 0, Ordering::Release);
+}
+
+/// Single-operation safe JNI helper wrapping exactly one call, fail-closed on pending exceptions.
+fn jcall<'local, T, F>(env: &mut jni::JNIEnv<'local>, f: F) -> Result<T, AndroidJniError>
 where
-    F: FnOnce(&mut jni::JNIEnv, &JObject) -> Result<R, PlatformError>,
+    F: FnOnce(&mut jni::JNIEnv<'local>) -> Result<T, jni::errors::Error>,
 {
-    let ctx = ndk_context::android_context();
-    let vm_ptr = ctx.vm() as *mut jni::sys::JavaVM;
-    let context_ptr = ctx.context() as jni::sys::jobject;
+    let res = f(env);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        if res.is_ok() {
+            return Err(AndroidJniError::JavaException);
+        }
+    }
+    res.map_err(AndroidJniError::from)
+}
+
+/// Resolves or initializes the cached JavaVM and Application Context.
+fn get_or_init_context() -> Result<&'static (JavaVM, GlobalRef), AndroidJniError> {
+    if let Some(ctx) = ANDROID_CTX.get() {
+        return Ok(ctx);
+    }
+
+    let ndk_ctx = ndk_context::android_context();
+    let vm_ptr = ndk_ctx.vm() as *mut jni::sys::JavaVM;
+    let context_ptr = ndk_ctx.context() as jni::sys::jobject;
 
     if vm_ptr.is_null() || context_ptr.is_null() {
-        return Err(PlatformError::Alarm("Android VM or context is null".into()));
+        return Err(AndroidJniError::Init("Android VM or context is null".into()));
     }
 
     let vm = unsafe { JavaVM::from_raw(vm_ptr) }
-        .map_err(|e| PlatformError::Alarm(format!("Failed to get JavaVM: {e}")))?;
+        .map_err(|e| AndroidJniError::Init(format!("Failed to get JavaVM: {e}")))?;
 
     let mut env = vm
         .attach_current_thread()
-        .map_err(|e| PlatformError::Alarm(format!("Failed to attach thread: {e}")))?;
+        .map_err(|e| AndroidJniError::Init(format!("Failed to attach thread: {e}")))?;
 
-    let context = unsafe { JObject::from_raw(context_ptr) };
+    let raw_context = unsafe { JObject::from_raw(context_ptr) };
+    let app_context_val = jcall(&mut env, |e| {
+        e.call_method(
+            &raw_context,
+            "getApplicationContext",
+            "()Landroid/content/Context;",
+            &[],
+        )
+    })?;
+    let app_context_obj = app_context_val.l()?;
+    if app_context_obj.as_raw().is_null() {
+        return Err(AndroidJniError::Init(
+            "getApplicationContext returned null".into(),
+        ));
+    }
 
-    f(&mut env, &context)
+    let global_ctx = jcall(&mut env, |e| e.new_global_ref(app_context_obj))?;
+    drop(env);
+    let _ = ANDROID_CTX.set((vm, global_ctx));
+
+    ANDROID_CTX
+        .get()
+        .ok_or_else(|| AndroidJniError::Init("Failed to get initialized Android context".into()))
+}
+
+/// Executes a closure with attached JNIEnv and cached Application Context inside a local reference frame.
+fn with_env_and_context<F, R>(f: F) -> Result<R, AndroidJniError>
+where
+    F: FnOnce(&mut jni::JNIEnv, &JObject) -> Result<R, AndroidJniError>,
+{
+    let (vm, app_ctx) = get_or_init_context()?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| AndroidJniError::Init(format!("Failed to attach thread: {e}")))?;
+
+    env.with_local_frame(32, |local_env| {
+        f(local_env, app_ctx.as_obj())
+    })
+}
+
+/// Shared intent builder creating explicit Intent directed at `CompletionAlarmReceiver`.
+fn build_alarm_intent<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &JObject,
+) -> Result<JObject<'local>, AndroidJniError> {
+    let intent_class = jcall(env, |e| e.find_class("android/content/Intent"))?;
+    let intent = jcall(env, |e| e.new_object(&intent_class, "()V", &[]))?;
+
+    let class_name = jcall(env, |e| {
+        e.new_string("com.unscreen.CompletionAlarmReceiver")
+    })?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            &intent,
+            "setClassName",
+            "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
+            &[
+                JValue::Object(context),
+                JValue::Object(&class_name.into()),
+            ],
+        )
+    })?;
+
+    let action_str = jcall(env, |e| {
+        e.new_string("com.unscreen.ACTION_SESSION_COMPLETED")
+    })?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            &intent,
+            "setAction",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&action_str.into())],
+        )
+    })?;
+
+    Ok(intent)
 }
 
 /// Resolves the internal storage directory on Android (`Context.getFilesDir()`).
 pub fn get_files_dir() -> Result<PathBuf, PlatformError> {
     with_env_and_context(|env, context| {
-        let files_dir = env
-            .call_method(context, "getFilesDir", "()Ljava/io/File;", &[])
-            .map_err(|e| PlatformError::Alarm(format!("getFilesDir: {e}")))?
-            .l()
-            .map_err(|e| PlatformError::Alarm(format!("filesDir obj: {e}")))?;
+        let files_dir = jcall(env, |e| {
+            e.call_method(context, "getFilesDir", "()Ljava/io/File;", &[])
+        })?
+        .l()?;
 
-        let path_obj = env
-            .call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
-            .map_err(|e| PlatformError::Alarm(format!("getAbsolutePath: {e}")))?
-            .l()
-            .map_err(|e| PlatformError::Alarm(format!("path obj: {e}")))?;
+        let path_obj = jcall(env, |e| {
+            e.call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
+        })?
+        .l()?;
 
         let jstr: jni::objects::JString = path_obj.into();
-        let path_str: String = env
-            .get_string(&jstr)
-            .map_err(|e| PlatformError::Alarm(format!("get_string: {e}")))?
-            .into();
+        let path_str: String = jcall(env, |e| e.get_string(&jstr))?.into();
 
         Ok(PathBuf::from(path_str))
     })
+    .map_err(|e| PlatformError::Alarm(format!("get_files_dir: {e}")))
 }
 
 /// Android platform adapter implementing `PlatformServices`.
@@ -74,6 +190,11 @@ pub struct AndroidPlatformServices;
 impl AndroidPlatformServices {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Queries whether the application is currently foregrounded.
+    pub fn is_foreground(&self) -> bool {
+        IS_FOREGROUND.load(Ordering::Acquire)
     }
 }
 
@@ -86,57 +207,28 @@ impl PlatformServices for AndroidPlatformServices {
         target_epoch_secs: u64,
     ) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let intent_class = env
-                .find_class("android/content/Intent")
-                .map_err(|e| PlatformError::Alarm(format!("find Intent: {e}")))?;
-            let receiver_class = env
-                .find_class("com/unscreen/CompletionAlarmReceiver")
-                .map_err(|e| PlatformError::Alarm(format!("find CompletionAlarmReceiver: {e}")))?;
+            let intent = build_alarm_intent(env, context)?;
 
-            let intent = env
-                .new_object(
-                    &intent_class,
-                    "(Landroid/content/Context;Ljava/lang/Class;)V",
+            let extra_key = jcall(env, |e| e.new_string("session_id"))?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;J)Landroid/content/Intent;",
                     &[
-                        JValue::Object(context),
-                        JValue::Object(&receiver_class.into()),
+                        JValue::Object(&extra_key.into()),
+                        JValue::Long(session_id as i64),
                     ],
                 )
-                .map_err(|e| PlatformError::Alarm(format!("new Intent: {e}")))?;
-
-            let action_str = env
-                .new_string("com.unscreen.ACTION_SESSION_COMPLETED")
-                .map_err(|e| PlatformError::Alarm(format!("new action string: {e}")))?;
-            env.call_method(
-                &intent,
-                "setAction",
-                "(Ljava/lang/String;)Landroid/content/Intent;",
-                &[JValue::Object(&action_str.into())],
-            )
-            .map_err(|e| PlatformError::Alarm(format!("setAction: {e}")))?;
-
-            let extra_key = env
-                .new_string("session_id")
-                .map_err(|e| PlatformError::Alarm(format!("new extra_key string: {e}")))?;
-            env.call_method(
-                &intent,
-                "putExtra",
-                "(Ljava/lang/String;J)Landroid/content/Intent;",
-                &[
-                    JValue::Object(&extra_key.into()),
-                    JValue::Long(session_id as i64),
-                ],
-            )
-            .map_err(|e| PlatformError::Alarm(format!("putExtra: {e}")))?;
+            })?;
 
             // PendingIntent.FLAG_UPDATE_CURRENT (0x08000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
             let flags = 0x08000000i32 | 0x04000000i32;
-            let pending_intent_class = env
-                .find_class("android/app/PendingIntent")
-                .map_err(|e| PlatformError::Alarm(format!("find PendingIntent: {e}")))?;
+            let pending_intent_class =
+                jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
 
-            let pending_intent = env
-                .call_static_method(
+            let pending_intent = jcall(env, |e| {
+                e.call_static_method(
                     &pending_intent_class,
                     "getBroadcast",
                     "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
@@ -147,82 +239,53 @@ impl PlatformServices for AndroidPlatformServices {
                         JValue::Int(flags),
                     ],
                 )
-                .map_err(|e| PlatformError::Alarm(format!("getBroadcast: {e}")))?
-                .l()
-                .map_err(|e| PlatformError::Alarm(format!("pendingIntent obj: {e}")))?;
+            })?
+            .l()?;
 
-            let alarm_service_str = env
-                .new_string("alarm")
-                .map_err(|e| PlatformError::Alarm(format!("new alarm str: {e}")))?;
-            let alarm_manager = env
-                .call_method(
+            let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
+            let alarm_manager = jcall(env, |e| {
+                e.call_method(
                     context,
                     "getSystemService",
                     "(Ljava/lang/String;)Ljava/lang/Object;",
                     &[JValue::Object(&alarm_service_str.into())],
                 )
-                .map_err(|e| PlatformError::Alarm(format!("getSystemService(alarm): {e}")))?
-                .l()
-                .map_err(|e| PlatformError::Alarm(format!("alarmManager obj: {e}")))?;
+            })?
+            .l()?;
 
             let target_millis = (target_epoch_secs as i64) * 1000;
             let rtc_wakeup = 0i32; // AlarmManager.RTC_WAKEUP
 
-            env.call_method(
-                &alarm_manager,
-                "setExactAndAllowWhileIdle",
-                "(IJLandroid/app/PendingIntent;)V",
-                &[
-                    JValue::Int(rtc_wakeup),
-                    JValue::Long(target_millis),
-                    JValue::Object(&pending_intent),
-                ],
-            )
-            .map_err(|e| PlatformError::Alarm(format!("setExactAndAllowWhileIdle: {e}")))?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &alarm_manager,
+                    "setExactAndAllowWhileIdle",
+                    "(IJLandroid/app/PendingIntent;)V",
+                    &[
+                        JValue::Int(rtc_wakeup),
+                        JValue::Long(target_millis),
+                        JValue::Object(&pending_intent),
+                    ],
+                )
+            })?;
 
             Ok(())
         })
+        .map_err(|e| PlatformError::Alarm(format!("schedule_completion_alarm: {e}")))
     }
 
-    /// Cancels scheduled completion alarm.
+    /// Cancels scheduled completion alarm using `PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE`.
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let intent_class = env
-                .find_class("android/content/Intent")
-                .map_err(|e| PlatformError::Alarm(format!("find Intent: {e}")))?;
-            let receiver_class = env
-                .find_class("com/unscreen/CompletionAlarmReceiver")
-                .map_err(|e| PlatformError::Alarm(format!("find CompletionAlarmReceiver: {e}")))?;
+            let intent = build_alarm_intent(env, context)?;
 
-            let intent = env
-                .new_object(
-                    &intent_class,
-                    "(Landroid/content/Context;Ljava/lang/Class;)V",
-                    &[
-                        JValue::Object(context),
-                        JValue::Object(&receiver_class.into()),
-                    ],
-                )
-                .map_err(|e| PlatformError::Alarm(format!("new Intent: {e}")))?;
+            // PendingIntent.FLAG_NO_CREATE (0x20000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
+            let flags = 0x20000000i32 | 0x04000000i32;
+            let pending_intent_class =
+                jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
 
-            let action_str = env
-                .new_string("com.unscreen.ACTION_SESSION_COMPLETED")
-                .map_err(|e| PlatformError::Alarm(format!("new action string: {e}")))?;
-            env.call_method(
-                &intent,
-                "setAction",
-                "(Ljava/lang/String;)Landroid/content/Intent;",
-                &[JValue::Object(&action_str.into())],
-            )
-            .map_err(|e| PlatformError::Alarm(format!("setAction: {e}")))?;
-
-            let flags = 0x08000000i32 | 0x04000000i32;
-            let pending_intent_class = env
-                .find_class("android/app/PendingIntent")
-                .map_err(|e| PlatformError::Alarm(format!("find PendingIntent: {e}")))?;
-
-            let pending_intent = env
-                .call_static_method(
+            let pending_intent = jcall(env, |e| {
+                e.call_static_method(
                     &pending_intent_class,
                     "getBroadcast",
                     "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
@@ -233,136 +296,131 @@ impl PlatformServices for AndroidPlatformServices {
                         JValue::Int(flags),
                     ],
                 )
-                .map_err(|e| PlatformError::Alarm(format!("getBroadcast: {e}")))?
-                .l()
-                .map_err(|e| PlatformError::Alarm(format!("pendingIntent obj: {e}")))?;
+            })?
+            .l()?;
 
             if !pending_intent.as_raw().is_null() {
-                let alarm_service_str = env
-                    .new_string("alarm")
-                    .map_err(|e| PlatformError::Alarm(format!("new alarm str: {e}")))?;
-                let alarm_manager = env
-                    .call_method(
+                let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
+                let alarm_manager = jcall(env, |e| {
+                    e.call_method(
                         context,
                         "getSystemService",
                         "(Ljava/lang/String;)Ljava/lang/Object;",
                         &[JValue::Object(&alarm_service_str.into())],
                     )
-                    .map_err(|e| PlatformError::Alarm(format!("getSystemService(alarm): {e}")))?
-                    .l()
-                    .map_err(|e| PlatformError::Alarm(format!("alarmManager obj: {e}")))?;
+                })?
+                .l()?;
 
-                let _ = env.call_method(
-                    &alarm_manager,
-                    "cancel",
-                    "(Landroid/app/PendingIntent;)V",
-                    &[JValue::Object(&pending_intent)],
-                );
+                let _ = jcall(env, |e| {
+                    e.call_method(
+                        &alarm_manager,
+                        "cancel",
+                        "(Landroid/app/PendingIntent;)V",
+                        &[JValue::Object(&pending_intent)],
+                    )
+                });
 
-                let _ = env.call_method(&pending_intent, "cancel", "()V", &[]);
+                let _ = jcall(env, |e| {
+                    e.call_method(&pending_intent, "cancel", "()V", &[])
+                });
             }
 
             Ok(())
         })
+        .map_err(|e| PlatformError::Alarm(format!("cancel_completion_alarm: {e}")))
     }
 
     /// Triggers non-jarring haptic feedback via Android Vibrator service.
     fn trigger_haptic(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let vibrator_service_str = env
-                .new_string("vibrator")
-                .map_err(|e| PlatformError::Haptics(format!("new vibrator str: {e}")))?;
-            let vibrator = env
-                .call_method(
+            let vibrator_service_str = jcall(env, |e| e.new_string("vibrator"))?;
+            let vibrator = jcall(env, |e| {
+                e.call_method(
                     context,
                     "getSystemService",
                     "(Ljava/lang/String;)Ljava/lang/Object;",
                     &[JValue::Object(&vibrator_service_str.into())],
                 )
-                .map_err(|e| PlatformError::Haptics(format!("getSystemService(vibrator): {e}")))?
-                .l()
-                .map_err(|e| PlatformError::Haptics(format!("vibrator obj: {e}")))?;
+            })?
+            .l()?;
 
             if !vibrator.as_raw().is_null() {
-                let _ = env.call_method(&vibrator, "vibrate", "(J)V", &[JValue::Long(400)]);
+                let _ = jcall(env, |e| {
+                    e.call_method(&vibrator, "vibrate", "(J)V", &[JValue::Long(400)])
+                });
             }
 
             Ok(())
         })
+        .map_err(|e| PlatformError::Haptics(format!("trigger_haptic: {e}")))
     }
 
     /// Plays subtle completion notification chime via `RingtoneManager`.
     fn play_completion_sound(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let ringtone_manager_class = env
-                .find_class("android/media/RingtoneManager")
-                .map_err(|e| PlatformError::Audio(format!("find RingtoneManager: {e}")))?;
+            let ringtone_manager_class =
+                jcall(env, |e| e.find_class("android/media/RingtoneManager"))?;
 
             // RingtoneManager.TYPE_NOTIFICATION = 2
-            let uri = env
-                .call_static_method(
+            let uri = jcall(env, |e| {
+                e.call_static_method(
                     &ringtone_manager_class,
                     "getDefaultUri",
                     "(I)Landroid/net/Uri;",
                     &[JValue::Int(2)],
                 )
-                .map_err(|e| PlatformError::Audio(format!("getDefaultUri: {e}")))?
-                .l()
-                .map_err(|e| PlatformError::Audio(format!("uri obj: {e}")))?;
+            })?
+            .l()?;
 
             if !uri.as_raw().is_null() {
-                let ringtone = env
-                    .call_static_method(
+                let ringtone = jcall(env, |e| {
+                    e.call_static_method(
                         &ringtone_manager_class,
                         "getRingtone",
                         "(Landroid/content/Context;Landroid/net/Uri;)Landroid/media/Ringtone;",
                         &[JValue::Object(context), JValue::Object(&uri)],
                     )
-                    .map_err(|e| PlatformError::Audio(format!("getRingtone: {e}")))?
-                    .l()
-                    .map_err(|e| PlatformError::Audio(format!("ringtone obj: {e}")))?;
+                })?
+                .l()?;
 
                 if !ringtone.as_raw().is_null() {
-                    let _ = env.call_method(&ringtone, "play", "()V", &[]);
+                    let _ = jcall(env, |e| e.call_method(&ringtone, "play", "()V", &[]));
                 }
             }
 
             Ok(())
         })
+        .map_err(|e| PlatformError::Audio(format!("play_completion_sound: {e}")))
     }
 
     /// Cancels heads-up notification via `NotificationManager`.
     fn cancel_notification(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let notification_service_str = env
-                .new_string("notification")
-                .map_err(|e| PlatformError::Notification(format!("new notification str: {e}")))?;
-            let notification_manager = env
-                .call_method(
+            let notification_service_str = jcall(env, |e| e.new_string("notification"))?;
+            let notification_manager = jcall(env, |e| {
+                e.call_method(
                     context,
                     "getSystemService",
                     "(Ljava/lang/String;)Ljava/lang/Object;",
                     &[JValue::Object(&notification_service_str.into())],
                 )
-                .map_err(|e| {
-                    PlatformError::Notification(format!("getSystemService(notification): {e}"))
-                })?
-                .l()
-                .map_err(|e| {
-                    PlatformError::Notification(format!("notificationManager obj: {e}"))
-                })?;
+            })?
+            .l()?;
 
             if !notification_manager.as_raw().is_null() {
                 // Cancel notification ID 1001 (matching CompletionAlarmReceiver.NOTIFICATION_ID)
-                let _ = env.call_method(
-                    &notification_manager,
-                    "cancel",
-                    "(I)V",
-                    &[JValue::Int(1001)],
-                );
+                let _ = jcall(env, |e| {
+                    e.call_method(
+                        &notification_manager,
+                        "cancel",
+                        "(I)V",
+                        &[JValue::Int(1001)],
+                    )
+                });
             }
 
             Ok(())
         })
+        .map_err(|e| PlatformError::Notification(format!("cancel_notification: {e}")))
     }
 }
