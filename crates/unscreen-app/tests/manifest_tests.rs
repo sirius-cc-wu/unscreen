@@ -69,12 +69,12 @@ fn test_ac_3_1_manifest_permissions_and_components() {
         "Manifest must register .MainActivity"
     );
     assert!(
-        content.contains("android.app.lib_name"),
-        "MainActivity must declare meta-data android.app.lib_name"
+        content.contains("android:theme=\"@style/AppTheme\""),
+        "Manifest must specify android:theme=\"@style/AppTheme\""
     );
     assert!(
-        content.contains("unscreen_app"),
-        "android.app.lib_name value must be unscreen_app"
+        content.contains("android:launchMode=\"singleTask\""),
+        "MainActivity must specify android:launchMode=\"singleTask\""
     );
 
     assert!(

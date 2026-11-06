@@ -1,5 +1,8 @@
 //! Unscreen Dioxus application library and presentation views.
 
+#[cfg(all(feature = "desktop", feature = "mobile"))]
+compile_error!("Features 'desktop' and 'mobile' cannot be active simultaneously.");
+
 pub mod components;
 pub mod coordinator;
 pub mod platform;
@@ -11,12 +14,9 @@ pub use platform::DesktopMockPlatform;
 pub use views::{ActiveSessionView, CompletionView, HistoryView, PresetPickerView};
 
 use dioxus::prelude::*;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unscreen_core::JsonStore;
 
 /// Default storage directory for local durable JSON storage.
@@ -40,42 +40,6 @@ pub enum ViewRoute {
     #[default]
     PresetPicker,
     History,
-}
-
-/// Minimal future to sleep asynchronously for visual refresh intervals.
-struct AsyncSleep {
-    deadline: Instant,
-    spawned: bool,
-}
-
-impl AsyncSleep {
-    fn new(duration: Duration) -> Self {
-        Self {
-            deadline: Instant::now() + duration,
-            spawned: false,
-        }
-    }
-}
-
-impl Future for AsyncSleep {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if Instant::now() >= self.deadline {
-            Poll::Ready(())
-        } else {
-            if !self.spawned {
-                self.spawned = true;
-                let waker = cx.waker().clone();
-                let remaining = self.deadline.saturating_duration_since(Instant::now());
-                std::thread::spawn(move || {
-                    std::thread::sleep(remaining);
-                    waker.wake();
-                });
-            }
-            Poll::Pending
-        }
-    }
 }
 
 /// Top-level application component routing between views based on coordinator state.
@@ -102,7 +66,7 @@ pub fn App() -> Element {
     // 1Hz tick loop driving countdown and completion evaluation
     use_future(move || async move {
         loop {
-            AsyncSleep::new(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -182,10 +146,9 @@ pub fn App() -> Element {
     }
 }
 
-/// Native activity entrypoint for Android target.
-#[cfg(target_os = "android")]
+/// Unmangled entrypoint for Android target.
+#[cfg(all(target_os = "android", not(test)))]
 #[no_mangle]
-pub fn android_main(_app: android_activity::AndroidApp) {
-    #[cfg(feature = "mobile")]
+pub extern "C" fn main() {
     dioxus::mobile::launch(App);
 }

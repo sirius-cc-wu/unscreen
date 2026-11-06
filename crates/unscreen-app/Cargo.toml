@@ -6,6 +6,11 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "unscreen-app"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [features]
 default = ["desktop"]
 desktop = ["dioxus/desktop"]
@@ -16,10 +21,13 @@ dioxus = { version = "0.6" }
 unscreen-core = { path = "../unscreen-core" }
 directories = "5.0"
 thiserror = "1.0"
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-android-activity = { version = "0.5", features = ["native-activity"] }
 ndk-context = "0.1"
 
 [dev-dependencies]

@@ -1,0 +1,60 @@
+package com.unscreen
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.result.contract.ActivityResultContracts
+import dev.dioxus.main.WryActivity
+
+class MainActivity : WryActivity() {
+    companion object {
+        @JvmField @Volatile var IS_FOREGROUNDED: Boolean = false
+        @Volatile private var processCreated: Boolean = false
+    }
+
+    private external fun nativeSetForeground(foreground: Boolean)
+
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (processCreated) {
+            android.util.Log.i("Unscreen", "R6_RESTART")
+            val intent = packageManager.getLaunchIntentForPackage(packageName)
+            intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            intent?.let(::startActivity)
+            android.os.Process.killProcess(android.os.Process.myPid())
+            return
+        }
+        processCreated = true
+        super.onCreate(savedInstanceState)
+
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            requestPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        IS_FOREGROUNDED = true
+        nativeSetForeground(true)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        IS_FOREGROUNDED = false
+        nativeSetForeground(false)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        moveTaskToBack(true)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isFinishing) {
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+}
