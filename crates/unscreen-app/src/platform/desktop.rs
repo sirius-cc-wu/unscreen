@@ -1,7 +1,7 @@
 //! Desktop platform adapter implementing PlatformServices for host execution.
 
 use chrono::TimeZone;
-use unscreen_core::{PlatformError, PlatformServices, SessionId};
+use unscreen_core::{InstalledApp, PlatformError, PlatformServices, SessionId};
 
 /// Desktop platform adapter implementing `PlatformServices`.
 #[derive(Debug, Default, Clone)]
@@ -48,5 +48,50 @@ impl PlatformServices for DesktopPlatformServices {
             .earliest()
             .map(|dt| dt.offset().local_minus_utc())
             .unwrap_or(0)
+    }
+
+    fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
+        Ok(vec![
+            InstalledApp {
+                package_name: "com.example.camera".into(),
+                activity_name: "com.example.camera.CameraActivity".into(),
+                label: "Camera".into(),
+            },
+            InstalledApp {
+                package_name: "com.example.maps".into(),
+                activity_name: "com.example.maps.MapsActivity".into(),
+                label: "Maps".into(),
+            },
+            InstalledApp {
+                package_name: "com.example.messages".into(),
+                activity_name: "com.example.messages.MessagesActivity".into(),
+                label: "Messages".into(),
+            },
+            InstalledApp {
+                package_name: "com.example.notes".into(),
+                activity_name: "com.example.notes.NotesActivity".into(),
+                label: "Notes".into(),
+            },
+            InstalledApp {
+                package_name: "com.example.threads".into(),
+                activity_name: "com.example.threads.ThreadsActivity".into(),
+                label: "Threads".into(),
+            },
+            InstalledApp {
+                package_name: "com.example.x".into(),
+                activity_name: "com.example.x.XActivity".into(),
+                label: "X".into(),
+            },
+            InstalledApp {
+                package_name: "com.example.youtube".into(),
+                activity_name: "com.example.youtube.YouTubeActivity".into(),
+                label: "YouTube".into(),
+            },
+        ])
+    }
+
+    fn launch_app(&self, package_name: &str, activity_name: &str) -> Result<(), PlatformError> {
+        println!("[desktop] launch_app: {package_name}/{activity_name}");
+        Ok(())
     }
 }

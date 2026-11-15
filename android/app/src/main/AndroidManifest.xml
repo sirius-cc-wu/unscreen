@@ -11,6 +11,14 @@
 
     <!-- Zero network boundary enforced: no network permissions permitted (ADR-001 INV-03) -->
 
+    <!-- Package visibility for launchable apps on Android 11+ (ADR-004) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:label="Unscreen"
@@ -28,6 +36,8 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 

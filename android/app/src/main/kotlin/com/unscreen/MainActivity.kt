@@ -12,6 +12,8 @@ class MainActivity : WryActivity() {
     }
 
     private external fun nativeSetForeground(foreground: Boolean)
+    private external fun nativeOnHomePressed()
+    private external fun nativeOnBackPressed()
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -46,9 +48,15 @@ class MainActivity : WryActivity() {
         nativeSetForeground(false)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        nativeOnHomePressed()
+    }
+
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        moveTaskToBack(true)
+        nativeOnBackPressed()
     }
 
     override fun onDestroy() {

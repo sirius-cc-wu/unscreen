@@ -21,7 +21,7 @@ dioxus = { version = "0.6" }
 unscreen-core = { path = "../unscreen-core" }
 directories = "5.0"
 thiserror = "1.0"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "sync", "macros"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

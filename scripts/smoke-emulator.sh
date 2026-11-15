@@ -24,6 +24,8 @@ done
 
 echo "Installing APK: $APK_PATH"
 adb install -r -g "$APK_PATH"
+echo "Setting com.unscreen/.MainActivity as default HOME activity..."
+adb shell cmd package set-home-activity com.unscreen/.MainActivity
 
 echo "Configuring logcat..."
 adb logcat -G 16M
@@ -54,6 +56,10 @@ adb shell input keyevent KEYCODE_HOME
 sleep 1
 CURRENT_PID=$(adb shell pidof -s com.unscreen 2>/dev/null | tr -d '\r' || true)
 [ "$CURRENT_PID" = "$PID1" ] || { echo "PID changed after HOME key!"; exit 1; }
+
+echo "Backgrounding com.unscreen via Settings under always_finish_activities=1..."
+adb shell am start -W -a android.settings.SETTINGS
+sleep 1
 
 echo "Relaunching app to trigger R6 restart branch..."
 adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n com.unscreen/.MainActivity

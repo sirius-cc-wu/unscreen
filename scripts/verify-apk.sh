@@ -38,6 +38,8 @@ awk '$NF=="main"{f=1} END{exit !f}' "$WORKSPACE/nm_out.txt" || { echo "Symbol 'm
 awk '$NF=="JNI_OnLoad"{f=1} END{exit !f}' "$WORKSPACE/nm_out.txt" || { echo "Symbol 'JNI_OnLoad' missing!"; exit 1; }
 awk '$NF=="Java_dev_dioxus_main_WryActivity_create"{f=1} END{exit !f}' "$WORKSPACE/nm_out.txt" || { echo "Symbol 'Java_dev_dioxus_main_WryActivity_create' missing!"; exit 1; }
 awk '$NF=="Java_com_unscreen_MainActivity_nativeSetForeground"{f=1} END{exit !f}' "$WORKSPACE/nm_out.txt" || { echo "Symbol 'Java_com_unscreen_MainActivity_nativeSetForeground' missing!"; exit 1; }
+awk '$NF=="Java_com_unscreen_MainActivity_nativeOnHomePressed"{f=1} END{exit !f}' "$WORKSPACE/nm_out.txt" || { echo "Symbol 'Java_com_unscreen_MainActivity_nativeOnHomePressed' missing!"; exit 1; }
+awk '$NF=="Java_com_unscreen_MainActivity_nativeOnBackPressed"{f=1} END{exit !f}' "$WORKSPACE/nm_out.txt" || { echo "Symbol 'Java_com_unscreen_MainActivity_nativeOnBackPressed' missing!"; exit 1; }
 
 echo "Verifying DEX classes..."
 "$BUILD_TOOLS_DIR/dexdump" "$APK_PATH" > "$WORKSPACE/dexdump_out.txt"

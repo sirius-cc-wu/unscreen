@@ -166,3 +166,73 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
     );
     assert!(coordinator.active_session().is_none());
 }
+
+#[test]
+fn test_s5_manifest_launcher_categories_and_queries() {
+    let content = get_manifest_content();
+
+    // MainActivity launcher categories (ADR-004)
+    assert!(
+        content.contains("android.intent.category.HOME"),
+        "MainActivity must declare android.intent.category.HOME"
+    );
+    assert!(
+        content.contains("android.intent.category.DEFAULT"),
+        "MainActivity must declare android.intent.category.DEFAULT"
+    );
+
+    // Package visibility <queries> block for launchable apps (API 30+)
+    let queries_start = content
+        .find("<queries>")
+        .expect("Manifest must contain <queries> block");
+    let queries_end = content[queries_start..]
+        .find("</queries>")
+        .expect("Manifest must close </queries> block")
+        + queries_start;
+    let queries_block = &content[queries_start..queries_end];
+    assert!(
+        queries_block.contains("android.intent.action.MAIN"),
+        "<queries> must declare android.intent.action.MAIN"
+    );
+    assert!(
+        queries_block.contains("android.intent.category.LAUNCHER"),
+        "<queries> must declare android.intent.category.LAUNCHER"
+    );
+
+    // Zero-network compliance (INV-03) and no broad QUERY_ALL_PACKAGES
+    assert!(
+        !content.contains("android.permission.INTERNET"),
+        "INV-03 violation: INTERNET permission forbidden"
+    );
+    assert!(
+        !content.contains("ACCESS_NETWORK_STATE"),
+        "INV-03 violation: ACCESS_NETWORK_STATE forbidden"
+    );
+    assert!(
+        !content.contains("ACCESS_WIFI_STATE"),
+        "INV-03 violation: ACCESS_WIFI_STATE forbidden"
+    );
+    assert!(
+        !content.contains("QUERY_ALL_PACKAGES"),
+        "ADR-004: Manifest must use <queries> instead of QUERY_ALL_PACKAGES"
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn test_s5_desktop_platform_sample_apps() {
+    let desktop = unscreen_app::platform::DesktopPlatformServices::new();
+    let apps = desktop
+        .list_installed_apps()
+        .expect("desktop list_installed_apps");
+    let labels: Vec<&str> = apps.iter().map(|a| a.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Camera", "Maps", "Messages", "Notes", "Threads", "X", "YouTube"
+        ]
+    );
+    assert!(desktop
+        .launch_app(&apps[0].package_name, &apps[0].activity_name)
+        .is_ok());
+}

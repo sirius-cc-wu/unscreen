@@ -12,19 +12,48 @@
 
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::JavaVM;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
-use unscreen_core::{PlatformError, PlatformServices, SessionId};
+use std::sync::{Mutex, OnceLock};
+use unscreen_core::{InstalledApp, LauncherNavEvent, PlatformError, PlatformServices, SessionId};
 
 /// Constant request code for completion alarm PendingIntent to ensure matching intent filters.
 const ALARM_REQUEST_CODE: i32 = 1001;
 
+/// Maximum number of queued navigation/lifecycle events retained before dropping the oldest.
+const MAX_NAV_EVENTS: usize = 64;
+
+/// Intent flags for launching an external app from ApplicationContext (`FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`).
+const LAUNCH_FLAGS: i32 = 0x10000000 | 0x00200000;
+
 /// Process-wide foreground lifecycle tracker synchronized via JNI hook.
 static IS_FOREGROUND: AtomicBool = AtomicBool::new(true);
 
+/// Process-wide queue of launcher navigation and lifecycle events from `MainActivity`.
+static NAV_EVENTS: Mutex<VecDeque<LauncherNavEvent>> = Mutex::new(VecDeque::new());
+
+/// Process-wide async notifier woken whenever a new `LauncherNavEvent` is queued.
+static NAV_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
 /// Process-wide cache for JavaVM and Application Context GlobalRef.
 static ANDROID_CTX: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+
+/// Returns the process-wide `Notify` woken when `MainActivity` queues a `LauncherNavEvent`.
+pub fn nav_notify() -> &'static tokio::sync::Notify {
+    NAV_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Enqueues a navigation/lifecycle event, capping the queue at `MAX_NAV_EVENTS`, and wakes listeners.
+fn push_nav_event(event: LauncherNavEvent) {
+    let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= MAX_NAV_EVENTS {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+    drop(queue);
+    nav_notify().notify_one();
+}
 
 /// Internal error wrapper for Android JNI operations.
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +73,33 @@ pub extern "system" fn Java_com_unscreen_MainActivity_nativeSetForeground(
     _this: jni::objects::JObject,
     foreground: jni::sys::jboolean,
 ) {
-    IS_FOREGROUND.store(foreground != 0, Ordering::Release);
+    let is_fg = foreground != 0;
+    let prev = IS_FOREGROUND.swap(is_fg, Ordering::AcqRel);
+    if prev != is_fg {
+        push_nav_event(if is_fg {
+            LauncherNavEvent::Resume
+        } else {
+            LauncherNavEvent::Pause
+        });
+    }
+}
+
+/// JNI native hook called from `MainActivity.onNewIntent()` when the Android Home button is pressed.
+#[no_mangle]
+pub extern "system" fn Java_com_unscreen_MainActivity_nativeOnHomePressed(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) {
+    push_nav_event(LauncherNavEvent::Home);
+}
+
+/// JNI native hook called from `MainActivity.onBackPressed()`.
+#[no_mangle]
+pub extern "system" fn Java_com_unscreen_MainActivity_nativeOnBackPressed(
+    _env: jni::JNIEnv,
+    _this: jni::objects::JObject,
+) {
+    push_nav_event(LauncherNavEvent::Back);
 }
 
 /// Single-operation safe JNI helper wrapping exactly one call, fail-closed on pending exceptions.
@@ -440,4 +495,261 @@ impl PlatformServices for AndroidPlatformServices {
         });
         offset_res.unwrap_or(0)
     }
+
+    /// Queries launchable activities via `PackageManager.queryIntentActivities` (`ACTION_MAIN` + `CATEGORY_LAUNCHER`).
+    fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
+        with_env_and_context(|env, context| {
+            let pm = jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "getPackageManager",
+                    "()Landroid/content/pm/PackageManager;",
+                    &[],
+                )
+            })?
+            .l()?;
+            if pm.as_raw().is_null() {
+                return Err(AndroidJniError::Init(
+                    "getPackageManager returned null".into(),
+                ));
+            }
+
+            let intent_class = jcall(env, |e| e.find_class("android/content/Intent"))?;
+            let action_str = jcall(env, |e| e.new_string("android.intent.action.MAIN"))?;
+            let intent = jcall(env, |e| {
+                e.new_object(
+                    &intent_class,
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&action_str.into())],
+                )
+            })?;
+            let category_str =
+                jcall(env, |e| e.new_string("android.intent.category.LAUNCHER"))?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "addCategory",
+                    "(Ljava/lang/String;)Landroid/content/Intent;",
+                    &[JValue::Object(&category_str.into())],
+                )
+            })?;
+
+            let list = jcall(env, |e| {
+                e.call_method(
+                    &pm,
+                    "queryIntentActivities",
+                    "(Landroid/content/Intent;I)Ljava/util/List;",
+                    &[JValue::Object(&intent), JValue::Int(0)],
+                )
+            })?
+            .l()?;
+            if list.as_raw().is_null() {
+                return Ok(Vec::new());
+            }
+
+            let size = jcall(env, |e| e.call_method(&list, "size", "()I", &[]))?.i()?;
+            let mut apps = Vec::with_capacity(size.max(0) as usize);
+
+            for idx in 0..size {
+                // Isolate each ResolveInfo lookup in its own local ref frame so a single
+                // malformed/null entry cannot fail the entire app list or exhaust local refs.
+                let entry_res: Result<Option<InstalledApp>, AndroidJniError> =
+                    env.with_local_frame(16, |iter_env| {
+                        let resolve_info = jcall(iter_env, |e| {
+                            e.call_method(
+                                &list,
+                                "get",
+                                "(I)Ljava/lang/Object;",
+                                &[JValue::Int(idx)],
+                            )
+                        })?
+                        .l()?;
+                        if resolve_info.as_raw().is_null() {
+                            return Ok(None);
+                        }
+
+                        let activity_info = jcall(iter_env, |e| {
+                            e.get_field(
+                                &resolve_info,
+                                "activityInfo",
+                                "Landroid/content/pm/ActivityInfo;",
+                            )
+                        })?
+                        .l()?;
+                        if activity_info.as_raw().is_null() {
+                            return Ok(None);
+                        }
+
+                        let pkg_obj = jcall(iter_env, |e| {
+                            e.get_field(&activity_info, "packageName", "Ljava/lang/String;")
+                        })?
+                        .l()?;
+                        if pkg_obj.as_raw().is_null() {
+                            return Ok(None);
+                        }
+                        let pkg_jstr: jni::objects::JString = pkg_obj.into();
+                        let package_name: String =
+                            jcall(iter_env, |e| e.get_string(&pkg_jstr))?.into();
+                        if package_name.is_empty() {
+                            return Ok(None);
+                        }
+
+                        let act_obj = jcall(iter_env, |e| {
+                            e.get_field(&activity_info, "name", "Ljava/lang/String;")
+                        })?
+                        .l()?;
+                        if act_obj.as_raw().is_null() {
+                            return Ok(None);
+                        }
+                        let act_jstr: jni::objects::JString = act_obj.into();
+                        let activity_name: String =
+                            jcall(iter_env, |e| e.get_string(&act_jstr))?.into();
+                        if activity_name.is_empty() {
+                            return Ok(None);
+                        }
+
+                        let label =
+                            read_resolve_info_label(iter_env, &resolve_info, &pm, &package_name);
+
+                        Ok(Some(InstalledApp {
+                            package_name,
+                            activity_name,
+                            label,
+                        }))
+                    });
+
+                if let Ok(Some(app)) = entry_res {
+                    apps.push(app);
+                }
+            }
+
+            Ok(apps)
+        })
+        .map_err(|e| PlatformError::Launcher(format!("list_installed_apps: {e}")))
+    }
+
+    /// Launches an installed app activity with `ACTION_MAIN`, `CATEGORY_LAUNCHER`, and task-reset flags.
+    fn launch_app(&self, package_name: &str, activity_name: &str) -> Result<(), PlatformError> {
+        if package_name.trim().is_empty() || activity_name.trim().is_empty() {
+            return Err(PlatformError::Launcher(
+                "launch_app: package_name and activity_name must be non-empty".into(),
+            ));
+        }
+
+        with_env_and_context(|env, context| {
+            let intent_class = jcall(env, |e| e.find_class("android/content/Intent"))?;
+            let action_str = jcall(env, |e| e.new_string("android.intent.action.MAIN"))?;
+            let intent = jcall(env, |e| {
+                e.new_object(
+                    &intent_class,
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&action_str.into())],
+                )
+            })?;
+
+            let category_str =
+                jcall(env, |e| e.new_string("android.intent.category.LAUNCHER"))?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "addCategory",
+                    "(Ljava/lang/String;)Landroid/content/Intent;",
+                    &[JValue::Object(&category_str.into())],
+                )
+            })?;
+
+            let component_class = jcall(env, |e| e.find_class("android/content/ComponentName"))?;
+            let pkg_str = jcall(env, |e| e.new_string(package_name))?;
+            let act_str = jcall(env, |e| e.new_string(activity_name))?;
+            let component = jcall(env, |e| {
+                e.new_object(
+                    &component_class,
+                    "(Ljava/lang/String;Ljava/lang/String;)V",
+                    &[
+                        JValue::Object(&pkg_str.into()),
+                        JValue::Object(&act_str.into()),
+                    ],
+                )
+            })?;
+
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "setComponent",
+                    "(Landroid/content/ComponentName;)Landroid/content/Intent;",
+                    &[JValue::Object(&component)],
+                )
+            })?;
+
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "addFlags",
+                    "(I)Landroid/content/Intent;",
+                    &[JValue::Int(LAUNCH_FLAGS)],
+                )
+            })?;
+
+            jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "startActivity",
+                    "(Landroid/content/Intent;)V",
+                    &[JValue::Object(&intent)],
+                )
+            })?;
+
+            Ok(())
+        })
+        .map_err(|e| PlatformError::Launcher(format!("launch_app: {e}")))
+    }
+
+    /// Pops the next queued navigation or lifecycle event, recovering poisoned locks safely.
+    fn poll_nav_event(&self) -> Option<LauncherNavEvent> {
+        NAV_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+}
+
+/// Reads `ResolveInfo.loadLabel(pm).toString()`, falling back to `fallback_package_name` if null/empty/throwing.
+fn read_resolve_info_label(
+    env: &mut jni::JNIEnv,
+    resolve_info: &JObject,
+    pm: &JObject,
+    fallback_package_name: &str,
+) -> String {
+    let res: Result<String, AndroidJniError> = (|| {
+        let label_cs = jcall(env, |e| {
+            e.call_method(
+                resolve_info,
+                "loadLabel",
+                "(Landroid/content/pm/PackageManager;)Ljava/lang/CharSequence;",
+                &[JValue::Object(pm)],
+            )
+        })?
+        .l()?;
+        if label_cs.as_raw().is_null() {
+            return Ok(fallback_package_name.to_string());
+        }
+
+        let label_str_obj = jcall(env, |e| {
+            e.call_method(&label_cs, "toString", "()Ljava/lang/String;", &[])
+        })?
+        .l()?;
+        if label_str_obj.as_raw().is_null() {
+            return Ok(fallback_package_name.to_string());
+        }
+
+        let label_jstr: jni::objects::JString = label_str_obj.into();
+        let label: String = jcall(env, |e| e.get_string(&label_jstr))?.into();
+        if label.trim().is_empty() {
+            Ok(fallback_package_name.to_string())
+        } else {
+            Ok(label)
+        }
+    })();
+
+    res.unwrap_or_else(|_| fallback_package_name.to_string())
 }
