@@ -228,9 +228,7 @@ fn test_s5_desktop_platform_sample_apps() {
     let labels: Vec<&str> = apps.iter().map(|a| a.label.as_str()).collect();
     assert_eq!(
         labels,
-        vec![
-            "Camera", "Maps", "Messages", "Notes", "Threads", "X", "YouTube"
-        ]
+        vec!["Camera", "Maps", "Messages", "Notes", "Threads", "X", "YouTube"]
     );
     assert!(desktop
         .launch_app(&apps[0].package_name, &apps[0].activity_name)

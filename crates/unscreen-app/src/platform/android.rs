@@ -523,8 +523,7 @@ impl PlatformServices for AndroidPlatformServices {
                     &[JValue::Object(&action_str.into())],
                 )
             })?;
-            let category_str =
-                jcall(env, |e| e.new_string("android.intent.category.LAUNCHER"))?;
+            let category_str = jcall(env, |e| e.new_string("android.intent.category.LAUNCHER"))?;
             let _ = jcall(env, |e| {
                 e.call_method(
                     &intent,
@@ -553,8 +552,8 @@ impl PlatformServices for AndroidPlatformServices {
             for idx in 0..size {
                 // Isolate each ResolveInfo lookup in its own local ref frame so a single
                 // malformed/null entry cannot fail the entire app list or exhaust local refs.
-                let entry_res: Result<Option<InstalledApp>, AndroidJniError> =
-                    env.with_local_frame(16, |iter_env| {
+                let entry_res: Result<Option<InstalledApp>, AndroidJniError> = env
+                    .with_local_frame(16, |iter_env| {
                         let resolve_info = jcall(iter_env, |e| {
                             e.call_method(
                                 &list,
@@ -647,8 +646,7 @@ impl PlatformServices for AndroidPlatformServices {
                 )
             })?;
 
-            let category_str =
-                jcall(env, |e| e.new_string("android.intent.category.LAUNCHER"))?;
+            let category_str = jcall(env, |e| e.new_string("android.intent.category.LAUNCHER"))?;
             let _ = jcall(env, |e| {
                 e.call_method(
                     &intent,

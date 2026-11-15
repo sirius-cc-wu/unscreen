@@ -199,7 +199,9 @@ impl PlatformServices for MockPlatformServices {
 
     fn launch_app(&self, package_name: &str, activity_name: &str) -> Result<(), PlatformError> {
         if *self.fail_launcher.lock().unwrap() {
-            return Err(PlatformError::Launcher("Mock launcher launch failure".into()));
+            return Err(PlatformError::Launcher(
+                "Mock launcher launch failure".into(),
+            ));
         }
         self.launched_apps
             .lock()

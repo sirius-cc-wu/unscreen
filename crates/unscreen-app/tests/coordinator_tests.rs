@@ -463,10 +463,7 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
         restarted.app_policy("com.example.camera"),
         AppPolicy::Pinned
     );
-    assert_eq!(
-        restarted.app_policy("com.youtube"),
-        AppPolicy::Distracting
-    );
+    assert_eq!(restarted.app_policy("com.youtube"), AppPolicy::Distracting);
 
     // Modify config on disk and verify restore_on_launch reloads even on Idle
     let mut disk_cfg = LauncherConfig::default();
@@ -499,10 +496,7 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
         restarted.set_app_policy("com.youtube", AppPolicy::Normal),
         Err(CoordinatorError::BlockedDuringFocus)
     ));
-    assert_eq!(
-        restarted.app_policy("com.youtube"),
-        AppPolicy::Distracting
-    );
+    assert_eq!(restarted.app_policy("com.youtube"), AppPolicy::Distracting);
     assert!(matches!(
         restarted.navigate_to(ViewRoute::ManageApps),
         Err(CoordinatorError::BlockedDuringFocus)
@@ -576,10 +570,7 @@ fn test_launcher_oc_l4_l5_deliberate_pause_and_saturating_duration() {
         .expect("trigger pause");
     assert_eq!(outcome, LaunchOutcome::PendingPause);
     assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    assert_eq!(
-        coord.pending_pause().map(|p| &p.app),
-        Some(&youtube)
-    );
+    assert_eq!(coord.pending_pause().map(|p| &p.app), Some(&youtube));
 
     // Backward Instant / earlier timestamp saturates via saturating_duration_since
     assert_eq!(coord.pause_remaining_secs(t0), Some(5));
@@ -681,9 +672,7 @@ fn test_launcher_oc_l5b_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
     assert_eq!(coord.current_route(), ViewRoute::Home);
 
     // on_home_pressed clears pending_pause and friction_dialog_open, returns to Home
-    coord
-        .request_app_launch(youtube, t0)
-        .expect("start pause");
+    coord.request_app_launch(youtube, t0).expect("start pause");
     coord.set_friction_dialog_open(true);
     coord.on_home_pressed();
     assert!(coord.pending_pause().is_none());
@@ -724,7 +713,9 @@ fn test_launcher_oc_l5b_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
         .start_session(DurationPreset::TenMinutes, 3_000_000)
         .expect("start session 3");
     let mut restored = SessionCoordinator::new(store, platform);
-    restored.navigate_to(ViewRoute::History).expect("nav history");
+    restored
+        .navigate_to(ViewRoute::History)
+        .expect("nav history");
     let res = restored.restore_on_launch(3100).expect("restore");
     assert!(matches!(res, SessionRestoreResult::Resumed(_)));
     assert_eq!(restored.current_route(), ViewRoute::Home);
