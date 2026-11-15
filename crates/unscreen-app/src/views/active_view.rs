@@ -8,10 +8,11 @@ use unscreen_core::DurationPreset;
 pub fn ActiveSessionView(
     remaining_secs: u32,
     preset: DurationPreset,
+    show_friction_dialog: bool,
+    on_toggle_friction: EventHandler<bool>,
+    on_open_all_apps: EventHandler<()>,
     on_abandon: EventHandler<()>,
 ) -> Element {
-    let mut show_friction_dialog = use_signal(|| false);
-
     let minutes = remaining_secs / 60;
     let seconds = remaining_secs % 60;
     let formatted_time = format!("{:02}:{:02}", minutes, seconds);
@@ -42,23 +43,28 @@ pub fn ActiveSessionView(
                 }
             }
 
-            // Subtle Quit Trigger
+            // Subtle Utility Apps & Quit Triggers
             footer {
-                style: "text-align: center;",
+                style: "display: flex; flex-direction: column; align-items: center; gap: 16px;",
+                button {
+                    style: "background-color: transparent; color: #555555; border: none; font-size: 0.85rem; cursor: pointer; text-decoration: underline; padding: 6px 12px;",
+                    onclick: move |_| on_open_all_apps.call(()),
+                    "All Apps"
+                }
                 button {
                     style: "background-color: transparent; color: #444444; border: 1px solid #222222; border-radius: 20px; font-size: 0.85rem; padding: 8px 24px; cursor: pointer; transition: color 0.15s ease;",
-                    onclick: move |_| show_friction_dialog.set(true),
+                    onclick: move |_| on_toggle_friction.call(true),
                     "Quit"
                 }
             }
 
             // Gentle Friction Interception Modal
-            if *show_friction_dialog.read() {
+            if show_friction_dialog {
                 FrictionDialog {
                     remaining_secs: remaining_secs,
-                    on_cancel: move |_| show_friction_dialog.set(false),
+                    on_cancel: move |_| on_toggle_friction.call(false),
                     on_confirm: move |_| {
-                        show_friction_dialog.set(false);
+                        on_toggle_friction.call(false);
                         on_abandon.call(());
                     },
                 }
