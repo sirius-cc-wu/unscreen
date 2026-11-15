@@ -1,6 +1,6 @@
 //! Atomic JSON persistence engine for active session snapshots and immutable history logs.
 
-use crate::models::{FocusSession, SessionLog};
+use crate::models::{FocusSession, LauncherConfig, SessionLog};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ pub struct JsonStore {
 impl JsonStore {
     pub const ACTIVE_SESSION_FILE: &'static str = "active_session.json";
     pub const SESSION_HISTORY_FILE: &'static str = "session_history.json";
+    pub const LAUNCHER_CONFIG_FILE: &'static str = "launcher_config.json";
 
     /// Creates or opens a `JsonStore` rooted at `base_dir`, creating parent directories if needed.
     pub fn new(base_dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
@@ -128,6 +129,30 @@ impl JsonStore {
                 Ok(history)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(StorageError::Io(e)),
+        }
+    }
+
+    /// Atomically persists launcher app policy configuration to `launcher_config.json`.
+    pub fn save_launcher_config(&self, config: &LauncherConfig) -> Result<(), StorageError> {
+        let bytes = serde_json::to_vec_pretty(config)?;
+        self.atomic_write(Self::LAUNCHER_CONFIG_FILE, &bytes)
+    }
+
+    /// Loads the launcher app policy configuration from `launcher_config.json`.
+    ///
+    /// Returns `Ok(LauncherConfig::default())` if the file does not exist or is whitespace-only.
+    pub fn load_launcher_config(&self) -> Result<LauncherConfig, StorageError> {
+        let target_path = self.base_dir.join(Self::LAUNCHER_CONFIG_FILE);
+        match fs::read(&target_path) {
+            Ok(data) => {
+                if data.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(LauncherConfig::default());
+                }
+                let config: LauncherConfig = serde_json::from_slice(&data)?;
+                Ok(config)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LauncherConfig::default()),
             Err(e) => Err(StorageError::Io(e)),
         }
     }

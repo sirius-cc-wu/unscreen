@@ -2,8 +2,10 @@
 
 use unscreen_core::{
     aggregate_daily_totals, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
-    format_relative_epoch_day, DailySummary, DurationPreset, FocusSession, SessionLog,
-    SessionRestoreResult, SessionState, SessionTickResult,
+    format_relative_epoch_day, sort_installed_apps, AppPolicy, DailySummary, DurationPreset,
+    FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent, MockPlatformServices,
+    PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionState,
+    SessionTickResult,
 };
 
 /// AC-1.1: Initializing FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000)
@@ -281,4 +283,122 @@ fn test_civil_calendar_and_relative_date_formatting() {
     // AC-1.9: epoch_secs_to_epoch_day with UTC+8 offset (+28800)
     assert_eq!(epoch_secs_to_epoch_day(1000, 28800), 0);
     assert_eq!(epoch_secs_to_epoch_day(80000, 28800), 1);
+}
+
+#[test]
+fn test_launcher_config_policies() {
+    let mut config = LauncherConfig::default();
+    assert_eq!(config.policy_for("com.example.camera"), AppPolicy::Normal);
+
+    config.set_policy("com.example.camera", AppPolicy::Pinned);
+    config.set_policy("com.example.youtube", AppPolicy::Distracting);
+    assert_eq!(config.policy_for("com.example.camera"), AppPolicy::Pinned);
+    assert_eq!(
+        config.policy_for("com.example.youtube"),
+        AppPolicy::Distracting
+    );
+    assert_eq!(config.policies.len(), 2);
+
+    // Setting back to Normal removes the map entry
+    config.set_policy("com.example.youtube", AppPolicy::Normal);
+    assert_eq!(config.policy_for("com.example.youtube"), AppPolicy::Normal);
+    assert_eq!(config.policies.len(), 1);
+    assert!(!config.policies.contains_key("com.example.youtube"));
+}
+
+#[test]
+fn test_sort_installed_apps_excludes_unscreen_and_sorts_case_insensitively() {
+    let apps = vec![
+        InstalledApp {
+            package_name: "com.youtube".into(),
+            activity_name: "com.youtube.Main".into(),
+            label: "YouTube".into(),
+        },
+        InstalledApp {
+            package_name: "com.unscreen".into(),
+            activity_name: "com.unscreen.MainActivity".into(),
+            label: "Unscreen".into(),
+        },
+        InstalledApp {
+            package_name: "com.example.b".into(),
+            activity_name: "MainB".into(),
+            label: "Notes".into(),
+        },
+        InstalledApp {
+            package_name: "com.example.a".into(),
+            activity_name: "Main2".into(),
+            label: "notes".into(),
+        },
+        InstalledApp {
+            package_name: "com.example.a".into(),
+            activity_name: "Main1".into(),
+            label: "notes".into(),
+        },
+        InstalledApp {
+            package_name: "com.example.alpha".into(),
+            activity_name: "Main".into(),
+            label: "alpha".into(),
+        },
+    ];
+
+    let sorted = sort_installed_apps(apps);
+    let keys: Vec<(&str, &str, &str)> = sorted
+        .iter()
+        .map(|a| {
+            (
+                a.label.as_str(),
+                a.package_name.as_str(),
+                a.activity_name.as_str(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        keys,
+        vec![
+            ("alpha", "com.example.alpha", "Main"),
+            ("Notes", "com.example.b", "MainB"),
+            ("notes", "com.example.a", "Main1"),
+            ("notes", "com.example.a", "Main2"),
+            ("YouTube", "com.youtube", "com.youtube.Main"),
+        ]
+    );
+}
+
+#[test]
+fn test_mock_platform_launcher_methods() {
+    let mock = MockPlatformServices::new();
+    let app = InstalledApp {
+        package_name: "com.example.camera".into(),
+        activity_name: "com.example.camera.Main".into(),
+        label: "Camera".into(),
+    };
+    mock.set_installed_apps(vec![app.clone()]);
+    assert_eq!(mock.list_installed_apps().unwrap(), vec![app]);
+
+    mock.launch_app("com.example.camera", "com.example.camera.Main")
+        .unwrap();
+    assert_eq!(
+        *mock.launched_apps.lock().unwrap(),
+        vec![(
+            "com.example.camera".to_string(),
+            "com.example.camera.Main".to_string()
+        )]
+    );
+
+    mock.push_nav_event(LauncherNavEvent::Home);
+    mock.push_nav_event(LauncherNavEvent::Back);
+    assert_eq!(mock.poll_nav_event(), Some(LauncherNavEvent::Home));
+    assert_eq!(mock.poll_nav_event(), Some(LauncherNavEvent::Back));
+    assert_eq!(mock.poll_nav_event(), None);
+
+    mock.set_fail_launcher(true);
+    assert!(matches!(
+        mock.list_installed_apps(),
+        Err(PlatformError::Launcher(_))
+    ));
+    assert!(matches!(
+        mock.launch_app("com.example.camera", "com.example.camera.Main"),
+        Err(PlatformError::Launcher(_))
+    ));
 }

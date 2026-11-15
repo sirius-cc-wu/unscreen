@@ -2,6 +2,7 @@
 
 use crate::math;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Milliseconds since Unix epoch for globally unique, sortable session identification.
 pub type SessionId = u64;
@@ -194,4 +195,57 @@ pub struct DailySummary {
     pub date_epoch_day: i64,
     pub total_completed_minutes: u32,
     pub total_attempts: u32,
+}
+
+/// Metadata for a launchable application installed on the device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub package_name: String,
+    pub activity_name: String,
+    pub label: String,
+}
+
+/// Classification policy controlling how an installed app is presented and launched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppPolicy {
+    Pinned,
+    #[default]
+    Normal,
+    Distracting,
+}
+
+/// Persisted per-package launcher policy configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    pub policies: BTreeMap<String, AppPolicy>,
+}
+
+impl LauncherConfig {
+    /// Returns the configured policy for `package_name`, defaulting to `AppPolicy::Normal`.
+    pub fn policy_for(&self, package_name: &str) -> AppPolicy {
+        self.policies.get(package_name).copied().unwrap_or_default()
+    }
+
+    /// Sets the policy for `package_name`, removing the entry if set back to `AppPolicy::Normal`.
+    pub fn set_policy(&mut self, package_name: &str, policy: AppPolicy) {
+        if policy == AppPolicy::Normal {
+            self.policies.remove(package_name);
+        } else {
+            self.policies.insert(package_name.to_string(), policy);
+        }
+    }
+}
+
+/// Filters out `com.unscreen` and sorts launchable apps case-insensitively by label.
+pub fn sort_installed_apps(mut apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
+    apps.retain(|app| app.package_name != "com.unscreen");
+    apps.sort_by_cached_key(|app| {
+        (
+            app.label.to_lowercase(),
+            app.label.clone(),
+            app.package_name.clone(),
+            app.activity_name.clone(),
+        )
+    });
+    apps
 }

@@ -1,7 +1,10 @@
 //! Storage persistence tests for unscreen-core JsonStore.
 
 use tempfile::tempdir;
-use unscreen_core::{DurationPreset, FocusSession, JsonStore, SessionLog, SessionState};
+use unscreen_core::{
+    AppPolicy, DurationPreset, FocusSession, JsonStore, LauncherConfig, SessionLog, SessionState,
+    StorageError,
+};
 
 /// AC-1.5: JsonStore atomic persistence:
 /// saving active session creates active_session.json;
@@ -139,4 +142,57 @@ fn test_no_leftover_temporary_files() {
             name
         );
     }
+}
+
+#[test]
+fn test_launcher_config_persistence_lifecycle() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store = JsonStore::new(tmp.path()).expect("Failed to initialize store");
+
+    // 1. Missing launcher_config.json returns default
+    let initial = store
+        .load_launcher_config()
+        .expect("Failed to load missing config");
+    assert_eq!(initial, LauncherConfig::default());
+
+    // 2. Whitespace-only launcher_config.json returns default
+    let config_path = tmp.path().join(JsonStore::LAUNCHER_CONFIG_FILE);
+    std::fs::write(&config_path, b"   \n\t  ").expect("Failed to write whitespace");
+    let whitespace_loaded = store
+        .load_launcher_config()
+        .expect("Failed to load whitespace config");
+    assert_eq!(whitespace_loaded, LauncherConfig::default());
+
+    // 3. Save and reload policies atomically
+    let mut config = LauncherConfig::default();
+    config.set_policy("com.example.camera", AppPolicy::Pinned);
+    config.set_policy("com.youtube", AppPolicy::Distracting);
+    store
+        .save_launcher_config(&config)
+        .expect("Failed to save launcher config");
+    assert!(config_path.exists());
+
+    let reloaded = store
+        .load_launcher_config()
+        .expect("Failed to reload launcher config");
+    assert_eq!(reloaded, config);
+
+    // Verify no temporary .tmp files remain
+    for entry in std::fs::read_dir(tmp.path()).expect("read_dir failed") {
+        let name = entry
+            .expect("valid entry")
+            .file_name()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            !name.ends_with(".tmp"),
+            "Leftover temporary file found: {}",
+            name
+        );
+    }
+
+    // 4. Corrupt JSON returns StorageError::Serialization
+    std::fs::write(&config_path, b"{not valid json").expect("Failed to write corrupt json");
+    let err = store.load_launcher_config();
+    assert!(matches!(err, Err(StorageError::Serialization(_))));
 }

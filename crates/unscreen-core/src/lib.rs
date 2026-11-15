@@ -15,8 +15,8 @@ pub use history::{
     format_relative_epoch_day,
 };
 pub use models::{
-    DailySummary, DurationPreset, FocusSession, SessionId, SessionLog, SessionRestoreResult,
-    SessionState, SessionTickResult,
+    sort_installed_apps, AppPolicy, DailySummary, DurationPreset, FocusSession, InstalledApp,
+    LauncherConfig, SessionId, SessionLog, SessionRestoreResult, SessionState, SessionTickResult,
 };
-pub use ports::{MockPlatformServices, PlatformError, PlatformServices};
+pub use ports::{LauncherNavEvent, MockPlatformServices, PlatformError, PlatformServices};
 pub use storage::{JsonStore, StorageError};

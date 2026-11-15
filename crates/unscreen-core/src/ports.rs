@@ -1,8 +1,18 @@
 //! Abstract platform services port for hardware-level operations (alarms, haptics, sounds).
 
-use crate::models::SessionId;
+use crate::models::{InstalledApp, SessionId};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Navigation and lifecycle events delivered from the host launcher activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherNavEvent {
+    Home,
+    Back,
+    Resume,
+    Pause,
+}
 
 /// Platform error types encountered during system interactions.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -19,6 +29,8 @@ pub enum PlatformError {
     PermissionDenied(String),
     #[error("Storage resolution failed: {0}")]
     Storage(String),
+    #[error("Launcher operation failed: {0}")]
+    Launcher(String),
 }
 
 /// Abstract port interface for platform-specific hardware capabilities.
@@ -51,6 +63,21 @@ pub trait PlatformServices: Send + Sync {
     fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 {
         0
     }
+
+    /// Queries launchable applications installed on the device.
+    fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
+        Ok(Vec::new())
+    }
+
+    /// Launches the specified application activity.
+    fn launch_app(&self, _package_name: &str, _activity_name: &str) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Polls the next queued launcher navigation or lifecycle event, if any.
+    fn poll_nav_event(&self) -> Option<LauncherNavEvent> {
+        None
+    }
 }
 
 /// In-memory mock implementation of `PlatformServices` for host testing.
@@ -64,6 +91,10 @@ pub struct MockPlatformServices {
     pub fail_alarm: Mutex<bool>,
     pub foreground: Arc<AtomicBool>,
     pub utc_offset_secs: Arc<AtomicI32>,
+    pub installed_apps: Mutex<Vec<InstalledApp>>,
+    pub launched_apps: Mutex<Vec<(String, String)>>,
+    pub nav_events: Mutex<VecDeque<LauncherNavEvent>>,
+    pub fail_launcher: Mutex<bool>,
 }
 
 impl Default for MockPlatformServices {
@@ -77,6 +108,10 @@ impl Default for MockPlatformServices {
             fail_alarm: Mutex::new(false),
             foreground: Arc::new(AtomicBool::new(true)),
             utc_offset_secs: Arc::new(AtomicI32::new(0)),
+            installed_apps: Mutex::new(Vec::new()),
+            launched_apps: Mutex::new(Vec::new()),
+            nav_events: Mutex::new(VecDeque::new()),
+            fail_launcher: Mutex::new(false),
         }
     }
 }
@@ -96,6 +131,18 @@ impl MockPlatformServices {
 
     pub fn set_utc_offset_secs(&self, offset: i32) {
         self.utc_offset_secs.store(offset, Ordering::Release);
+    }
+
+    pub fn set_installed_apps(&self, apps: Vec<InstalledApp>) {
+        *self.installed_apps.lock().unwrap() = apps;
+    }
+
+    pub fn push_nav_event(&self, event: LauncherNavEvent) {
+        self.nav_events.lock().unwrap().push_back(event);
+    }
+
+    pub fn set_fail_launcher(&self, fail: bool) {
+        *self.fail_launcher.lock().unwrap() = fail;
     }
 }
 
@@ -141,5 +188,27 @@ impl PlatformServices for MockPlatformServices {
 
     fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 {
         self.utc_offset_secs.load(Ordering::Acquire)
+    }
+
+    fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
+        if *self.fail_launcher.lock().unwrap() {
+            return Err(PlatformError::Launcher("Mock launcher list failure".into()));
+        }
+        Ok(self.installed_apps.lock().unwrap().clone())
+    }
+
+    fn launch_app(&self, package_name: &str, activity_name: &str) -> Result<(), PlatformError> {
+        if *self.fail_launcher.lock().unwrap() {
+            return Err(PlatformError::Launcher("Mock launcher launch failure".into()));
+        }
+        self.launched_apps
+            .lock()
+            .unwrap()
+            .push((package_name.to_string(), activity_name.to_string()));
+        Ok(())
+    }
+
+    fn poll_nav_event(&self) -> Option<LauncherNavEvent> {
+        self.nav_events.lock().unwrap().pop_front()
     }
 }
