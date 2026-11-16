@@ -2,6 +2,7 @@ package com.unscreen
 
 import android.content.Intent
 import android.os.Bundle
+import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
 import dev.dioxus.main.WryActivity
 
@@ -10,6 +11,8 @@ class MainActivity : WryActivity() {
         @JvmField @Volatile var IS_FOREGROUNDED: Boolean = false
         @Volatile private var processCreated: Boolean = false
     }
+
+    private var webViewRef: WebView? = null
 
     private external fun nativeSetForeground(foreground: Boolean)
     private external fun nativeOnHomePressed()
@@ -36,15 +39,25 @@ class MainActivity : WryActivity() {
         }
     }
 
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        webViewRef = webView
+        if (!IS_FOREGROUNDED) {
+            webView.onPause()
+        }
+    }
+
     override fun onResume() {
-        super.onResume()
         IS_FOREGROUNDED = true
         nativeSetForeground(true)
+        super.onResume()
+        webViewRef?.onResume()
     }
 
     override fun onPause() {
         IS_FOREGROUNDED = false
         nativeSetForeground(false)
+        webViewRef?.onPause()
         super.onPause()
     }
 

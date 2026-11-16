@@ -4,3 +4,7 @@ members = [
     "crates/unscreen-core",
     "crates/unscreen-app",
 ]
+exclude = ["vendor/dioxus-desktop"]
+
+[patch.crates-io]
+dioxus-desktop = { path = "vendor/dioxus-desktop" }
