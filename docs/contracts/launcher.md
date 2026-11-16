@@ -81,6 +81,7 @@ pub enum ViewRoute {
 pub struct PendingDeliberatePause {
     pub app: InstalledApp,
     pub started_at: std::time::Instant,
+    pub foreground_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,13 +116,16 @@ pub enum LaunchOutcome {
 
 - `pub fn current_route(&self) -> ViewRoute`
 - `pub fn pending_pause(&self) -> Option<&PendingDeliberatePause>`
-- `pub fn pause_remaining_secs(&self, now: std::time::Instant) -> Option<u32>` (returns `Some(5u64.saturating_sub(now.saturating_duration_since(started_at).as_secs()) as u32)` when `pending_pause` is `Some`)
+- `pub fn pause_remaining_secs(&self, now: std::time::Instant) -> Option<u32>` (returns `None` if `!self.platform.is_foreground()` or `pending.foreground_epoch != self.platform.foreground_epoch()`, otherwise `Some(5u64.saturating_sub(now.saturating_duration_since(started_at).as_secs()) as u32)`)
 - `pub fn installed_apps(&self) -> &[InstalledApp]`
 - `pub fn app_policy(&self, package_name: &str) -> AppPolicy`
 - `pub fn launcher_config(&self) -> &LauncherConfig`
 - `pub fn friction_dialog_open(&self) -> bool`
 - `pub fn set_friction_dialog_open(&mut self, open: bool)`
-- `pub fn poll_nav_event(&self) -> Option<LauncherNavEvent>`
+- `pub fn poll_nav_event(&self) -> Option<LauncherNavEvent>`: delegates to `PlatformServices::poll_nav_event()`, which atomically returns `None` when `!is_foreground()` and pops FIFO otherwise.
+- `pub fn requeue_nav_event(&self, event: LauncherNavEvent)`: delegates to `PlatformServices::requeue_nav_event(event)` (`push_front`).
+- `pub fn should_apply_nav_event(&self, event: LauncherNavEvent) -> bool`
+- `pub fn should_tick(&self, now_secs: u64) -> bool`
 - `pub fn navigate_to(&mut self, route: ViewRoute) -> Result<(), CoordinatorError>`:
   - Returns `Err(CoordinatorError::BlockedDuringFocus)` if `route == ViewRoute::ManageApps && self.active_session.is_some()`.
   - Clears `self.pending_pause = None` when navigating away from `ViewRoute::DeliberatePause`.
@@ -130,10 +134,9 @@ pub enum LaunchOutcome {
 
 ## Operation Contracts (`OC-L1`–`OC-L8`)
 
-### OC-L1: `SessionCoordinator::refresh_installed_apps(&mut self) -> Result<(), CoordinatorError>`
-- Calls `self.platform.list_installed_apps()`.
-- **On `Ok(raw_apps)`**: Updates `self.installed_apps = unscreen_core::sort_installed_apps(raw_apps)`.
-- **On `Err(e)`**: Preserves previous `self.installed_apps` and returns `Err(CoordinatorError::Platform(e))`.
+### OC-L1: `SessionCoordinator::query_sorted_installed_apps(&self) -> Result<SortedInstalledApps, CoordinatorError>` & `apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps)`
+- `query_sorted_installed_apps(&self)` calls `self.platform.list_installed_apps()` without mutating `self`, returning `Ok(SortedInstalledApps(unscreen_core::sort_installed_apps(raw_apps)))` (or `Err(CoordinatorError::Platform(e))`, preserving previous `self.installed_apps`).
+- `apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps)` updates `self.installed_apps` from the validated `SortedInstalledApps` newtype.
 
 ### OC-L2: `SessionCoordinator::visible_apps(&self) -> (Vec<InstalledApp>, Vec<InstalledApp>)`
 - Returns `(pinned_apps, all_apps)` from `self.installed_apps` and `self.launcher_config`, preserving `self.installed_apps` order.
@@ -149,12 +152,14 @@ pub enum LaunchOutcome {
 ### OC-L4: `SessionCoordinator::request_app_launch(&mut self, app: InstalledApp, now: std::time::Instant) -> Result<LaunchOutcome, CoordinatorError>`
 - Look up `policy = self.launcher_config.policy_for(&app.package_name)`.
 - **Case `Distracting` & `self.active_session.is_some()`**: Returns `Err(CoordinatorError::BlockedDuringFocus)`.
-- **Case `Distracting` & `self.active_session.is_none()`**: Sets `self.pending_pause = Some(PendingDeliberatePause { app, started_at: now })`, sets `self.current_route = ViewRoute::DeliberatePause`, returns `Ok(LaunchOutcome::PendingPause)`.
+- **Case `Distracting` & `self.active_session.is_none()`**: Sets `self.pending_pause = Some(PendingDeliberatePause { app, started_at: now, foreground_epoch: self.platform.foreground_epoch() })`, sets `self.current_route = ViewRoute::DeliberatePause`, returns `Ok(LaunchOutcome::PendingPause)`.
 - **Case `Pinned` or `Normal`**: Calls `self.platform.launch_app(&app.package_name, &app.activity_name)?`, resets `self.current_route = ViewRoute::Home`, returns `Ok(LaunchOutcome::Launched)`.
 
 ### OC-L5: `SessionCoordinator::confirm_deliberate_pause(&mut self, now: std::time::Instant) -> Result<(), CoordinatorError>`
 - If `self.active_session.is_some()`: Clears `self.pending_pause = None`, resets `self.current_route = ViewRoute::Home`, returns `Err(CoordinatorError::BlockedDuringFocus)`.
+- If `!self.platform.is_foreground()`: Calls `self.on_pause_lifecycle()` and returns `Err(CoordinatorError::NoPendingPause)`.
 - If `self.pending_pause` is `None`: Returns `Err(CoordinatorError::NoPendingPause)`.
+- If `pending.foreground_epoch != self.platform.foreground_epoch()`: Calls `self.on_pause_lifecycle()` and returns `Err(CoordinatorError::NoPendingPause)`.
 - If `now.saturating_duration_since(started_at) < Duration::from_secs(5)`: Returns `Err(CoordinatorError::PauseNotElapsed)`.
 - Otherwise calls `self.platform.launch_app(&app.package_name, &app.activity_name)?`, clears `self.pending_pause = None`, resets `self.current_route = ViewRoute::Home`, returns `Ok(())`.
 
@@ -177,4 +182,4 @@ pub enum LaunchOutcome {
 - Calls `cancel_deliberate_pause()` so a 5-second pause cannot expire passively while locked or backgrounded.
 
 ### OC-L9: `LauncherNavEvent::Resume` Dispatch
-- On `LauncherNavEvent::Resume`, `unscreen-app` invokes `refresh_installed_apps()` (OC-L1) and, if `active_session().is_some()`, invokes `tick(now_secs)` so any background-expired session transitions immediately to `CompletionView`.
+- On draining one or more `LauncherNavEvent::Resume` events while foregrounded, `unscreen-app` performs a coalesced app-list refresh (`OC-L1`) only if the sorted list changed, and executes a single post-drain `tick(now_secs)` (when `should_tick(now_secs)` is `true`) after all queued navigation events are processed so any background-expired session transitions cleanly to `CompletionView`.

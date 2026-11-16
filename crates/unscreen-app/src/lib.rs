@@ -10,7 +10,8 @@ pub mod views;
 
 pub use components::FrictionDialog;
 pub use coordinator::{
-    CoordinatorError, LaunchOutcome, PendingDeliberatePause, SessionCoordinator, ViewRoute,
+    CoordinatorError, LaunchOutcome, PendingDeliberatePause, SessionCoordinator,
+    SortedInstalledApps, ViewRoute,
 };
 pub use platform::DesktopMockPlatform;
 pub use views::{
@@ -31,39 +32,100 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn handle_nav_event(coordinator: &mut Signal<SessionCoordinator>, event: LauncherNavEvent) {
-    match event {
-        LauncherNavEvent::Home => coordinator.write().on_home_pressed(),
-        LauncherNavEvent::Back => coordinator.write().on_back_pressed(),
-        LauncherNavEvent::Pause => coordinator.write().on_pause_lifecycle(),
-        LauncherNavEvent::Resume => {
-            let _ = coordinator.write().refresh_installed_apps();
-            if coordinator.peek().active_session().is_some() {
-                let _ = coordinator.write().tick(current_epoch_secs());
-            }
-        }
+/// Abstraction for accessing session coordinator state in navigation lifecycle loops.
+pub trait NavCoordinatorHost {
+    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R;
+    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R;
+}
+
+impl NavCoordinatorHost for Signal<SessionCoordinator> {
+    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R {
+        f(&self.peek())
+    }
+
+    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R {
+        f(&mut self.write())
     }
 }
 
-fn drain_nav_events(coordinator: &mut Signal<SessionCoordinator>) {
+/// Queries installed apps if foregrounded and updates coordinator state only if the sorted list changed.
+pub fn refresh_installed_apps_if_changed<H: NavCoordinatorHost>(host: &mut H) {
+    if !host.peek_coord(|c| c.is_foreground()) {
+        return;
+    }
+    let query_res = host.peek_coord(|c| c.query_sorted_installed_apps());
+    let Ok(new_apps) = query_res else {
+        return;
+    };
+    let should_apply =
+        host.peek_coord(|c| c.is_foreground() && new_apps.as_slice() != c.installed_apps());
+    if should_apply {
+        host.write_coord(|c| c.apply_sorted_installed_apps(new_apps));
+    }
+}
+
+/// Dispatches an individual navigation event if pre-write predicate passes and host is foregrounded.
+pub fn handle_nav_event<H: NavCoordinatorHost>(host: &mut H, event: LauncherNavEvent) {
+    if !host.peek_coord(|c| c.should_apply_nav_event(event)) {
+        return;
+    }
+    if !host.peek_coord(|c| c.is_foreground()) {
+        host.peek_coord(|c| c.requeue_nav_event(event));
+        return;
+    }
+    host.write_coord(|c| match event {
+        LauncherNavEvent::Home => c.on_home_pressed(),
+        LauncherNavEvent::Back => c.on_back_pressed(),
+        LauncherNavEvent::Pause => c.on_pause_lifecycle(),
+        LauncherNavEvent::Resume => {}
+    });
+}
+
+/// Drains queued navigation events, coalescing `Resume` refresh and breaking on backgrounding.
+pub fn drain_nav_events<H: NavCoordinatorHost>(host: &mut H) {
+    let mut saw_resume = false;
     loop {
-        let next = coordinator.peek().poll_nav_event();
-        match next {
-            Some(event) => handle_nav_event(coordinator, event),
-            None => break,
+        let next = host.peek_coord(|c| c.poll_nav_event());
+        let Some(event) = next else {
+            break;
+        };
+        saw_resume |= matches!(event, LauncherNavEvent::Resume);
+        handle_nav_event(host, event);
+        if !host.peek_coord(|c| c.is_foreground()) {
+            break;
         }
+    }
+    if saw_resume {
+        refresh_installed_apps_if_changed(host);
+    }
+}
+
+/// Operation Contract 9: Orchestrates event drain and coalesced post-drain tick for a foreground wakeup.
+pub fn reconcile_nav_wakeup<H: NavCoordinatorHost>(host: &mut H, now_secs: u64) {
+    if !host.peek_coord(|c| c.is_foreground()) {
+        return;
+    }
+    drain_nav_events(host);
+
+    if host.peek_coord(|c| c.is_foreground() && c.should_tick(now_secs)) {
+        let _ = host.write_coord(|c| c.tick(now_secs));
     }
 }
 
 fn render_all_apps(
     mut coordinator: Signal<SessionCoordinator>,
+    mut pause_tick: Signal<Option<u32>>,
     apps: Vec<InstalledApp>,
 ) -> Element {
     rsx! {
         AllAppsView {
             apps: apps,
             on_launch_app: move |app| {
-                let _ = coordinator.write().request_app_launch(app, Instant::now());
+                if let Ok(LaunchOutcome::PendingPause) =
+                    coordinator.write().request_app_launch(app, Instant::now())
+                {
+                    pause_tick.set(Some(5));
+                }
             },
             on_back: move |_| {
                 let _ = coordinator.write().navigate_to(ViewRoute::Home);
@@ -103,22 +165,24 @@ pub fn App() -> Element {
         coord
     });
 
-    let mut pause_tick = use_signal(|| 0u64);
+    let mut pause_tick = use_signal(|| Some(5u32));
 
     use_context_provider(|| coordinator);
 
     // 2Hz tick & immediate native navigation/lifecycle event loop
     use_future(move || async move {
-        let _ = coordinator.write().refresh_installed_apps();
+        refresh_installed_apps_if_changed(&mut coordinator);
 
         loop {
-            drain_nav_events(&mut coordinator);
-
             #[cfg(target_os = "android")]
             {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    _ = crate::platform::android::nav_notify().notified() => {}
+                if !coordinator.peek().is_foreground() {
+                    crate::platform::android::nav_notify().notified().await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        _ = crate::platform::android::nav_notify().notified() => {}
+                    }
                 }
             }
             #[cfg(not(target_os = "android"))]
@@ -126,15 +190,15 @@ pub fn App() -> Element {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
 
-            drain_nav_events(&mut coordinator);
-
             if coordinator.peek().is_foreground() {
-                if coordinator.peek().active_session().is_some() {
-                    let _ = coordinator.write().tick(current_epoch_secs());
-                }
-                if coordinator.peek().pending_pause().is_some() {
-                    let next = pause_tick.peek().wrapping_add(1);
-                    pause_tick.set(next);
+                let now_secs = current_epoch_secs();
+                reconcile_nav_wakeup(&mut coordinator, now_secs);
+
+                if coordinator.peek().is_foreground() {
+                    let current_rem = coordinator.peek().pause_remaining_secs(Instant::now());
+                    if current_rem.is_some() && current_rem != *pause_tick.peek() {
+                        pause_tick.set(current_rem);
+                    }
                 }
             }
         }
@@ -192,7 +256,11 @@ pub fn App() -> Element {
                                 let _ = coordinator.write().start_session(preset, now_millis);
                             },
                             on_launch_app: move |app| {
-                                let _ = coordinator.write().request_app_launch(app, Instant::now());
+                                if let Ok(LaunchOutcome::PendingPause) =
+                                    coordinator.write().request_app_launch(app, Instant::now())
+                                {
+                                    pause_tick.set(Some(5));
+                                }
                             },
                             on_open_all_apps: move |_| {
                                 let _ = coordinator.write().navigate_to(ViewRoute::AllApps);
@@ -210,7 +278,7 @@ pub fn App() -> Element {
             ViewRoute::AllApps => {
                 let (_, all_apps) = coord_read.visible_apps();
                 drop(coord_read);
-                render_all_apps(coordinator, all_apps)
+                render_all_apps(coordinator, pause_tick, all_apps)
             }
             ViewRoute::ManageApps => {
                 let apps: Vec<(InstalledApp, AppPolicy)> = coord_read
@@ -238,11 +306,9 @@ pub fn App() -> Element {
                 }
             }
             ViewRoute::DeliberatePause => {
-                let _ = *pause_tick.read();
+                let remaining_secs = (*pause_tick.read()).unwrap_or(5);
                 if let Some(pending) = coord_read.pending_pause() {
                     let app = pending.app.clone();
-                    let remaining_secs =
-                        coord_read.pause_remaining_secs(Instant::now()).unwrap_or(0);
                     drop(coord_read);
                     rsx! {
                         DeliberatePauseView {
@@ -259,7 +325,7 @@ pub fn App() -> Element {
                 } else {
                     let (_, all_apps) = coord_read.visible_apps();
                     drop(coord_read);
-                    render_all_apps(coordinator, all_apps)
+                    render_all_apps(coordinator, pause_tick, all_apps)
                 }
             }
             ViewRoute::History => {

@@ -26,6 +26,23 @@ pub enum ViewRoute {
 pub struct PendingDeliberatePause {
     pub app: InstalledApp,
     pub started_at: Instant,
+    pub foreground_epoch: u64,
+}
+
+/// Validated newtype guaranteeing applications are sorted case-insensitively by label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortedInstalledApps(Vec<InstalledApp>);
+
+impl SortedInstalledApps {
+    /// Returns the sorted applications as a slice.
+    pub fn as_slice(&self) -> &[InstalledApp] {
+        &self.0
+    }
+
+    /// Consumes the wrapper, returning the underlying vector.
+    pub fn into_inner(self) -> Vec<InstalledApp> {
+        self.0
+    }
 }
 
 /// Result of requesting an application launch from the launcher.
@@ -285,12 +302,18 @@ impl SessionCoordinator {
 
     /// Returns remaining whole seconds on the active deliberate pause, if any.
     pub fn pause_remaining_secs(&self, now: Instant) -> Option<u32> {
-        self.pending_pause.as_ref().map(|pending| {
+        let pending = self.pending_pause.as_ref()?;
+        if !self.platform.is_foreground()
+            || pending.foreground_epoch != self.platform.foreground_epoch()
+        {
+            return None;
+        }
+        Some(
             DELIBERATE_PAUSE_DURATION
                 .as_secs()
                 .saturating_sub(now.saturating_duration_since(pending.started_at).as_secs())
-                as u32
-        })
+                as u32,
+        )
     }
 
     /// Returns the sorted list of installed launchable apps.
@@ -323,6 +346,48 @@ impl SessionCoordinator {
         self.platform.poll_nav_event()
     }
 
+    /// Requeues an unhandled navigation/lifecycle event at the platform queue.
+    pub fn requeue_nav_event(&self, event: LauncherNavEvent) {
+        self.platform.requeue_nav_event(event);
+    }
+
+    /// Read-only pre-write predicate determining whether handling `event` will mutate state.
+    pub fn should_apply_nav_event(&self, event: LauncherNavEvent) -> bool {
+        match event {
+            LauncherNavEvent::Home => {
+                self.current_route != ViewRoute::Home
+                    || self.pending_pause.is_some()
+                    || self.friction_dialog_open
+            }
+            LauncherNavEvent::Back => {
+                self.friction_dialog_open
+                    || self.completed_session.is_some()
+                    || self.current_route != ViewRoute::Home
+            }
+            LauncherNavEvent::Pause => {
+                self.pending_pause.is_some() || self.current_route == ViewRoute::DeliberatePause
+            }
+            LauncherNavEvent::Resume => false,
+        }
+    }
+
+    /// Evaluates whether an automated 1Hz tick would mutate session state or complete.
+    pub fn should_tick(&self, now_secs: u64) -> bool {
+        if !self.is_foreground() {
+            return false;
+        }
+        let Some(session) = &self.active_session else {
+            return false;
+        };
+        let mut sim = session.clone();
+        match sim.evaluate_tick(now_secs) {
+            SessionTickResult::Completed(_) => true,
+            SessionTickResult::Running { remaining_secs } => {
+                remaining_secs != session.last_known_remaining_secs
+            }
+        }
+    }
+
     /// Navigates to `route`, rejecting `ManageApps` while a focus session is active.
     pub fn navigate_to(&mut self, route: ViewRoute) -> Result<(), CoordinatorError> {
         if route == ViewRoute::ManageApps && self.active_session.is_some() {
@@ -335,11 +400,15 @@ impl SessionCoordinator {
         Ok(())
     }
 
-    /// OC-L1: Queries installed apps from the platform and updates the sorted cache on success.
-    pub fn refresh_installed_apps(&mut self) -> Result<(), CoordinatorError> {
+    /// OC-L1: Queries installed apps from the platform and returns them sorted by label without mutating state.
+    pub fn query_sorted_installed_apps(&self) -> Result<SortedInstalledApps, CoordinatorError> {
         let raw_apps = self.platform.list_installed_apps()?;
-        self.installed_apps = sort_installed_apps(raw_apps);
-        Ok(())
+        Ok(SortedInstalledApps(sort_installed_apps(raw_apps)))
+    }
+
+    /// OC-L1: Applies a pre-sorted list of installed apps directly to the coordinator state.
+    pub fn apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps) {
+        self.installed_apps = sorted_apps.0;
     }
 
     /// OC-L2: Returns `(pinned_apps, all_apps)` filtered by active-session distraction rules.
@@ -397,6 +466,7 @@ impl SessionCoordinator {
                 self.pending_pause = Some(PendingDeliberatePause {
                     app,
                     started_at: now,
+                    foreground_epoch: self.platform.foreground_epoch(),
                 });
                 self.current_route = ViewRoute::DeliberatePause;
                 Ok(LaunchOutcome::PendingPause)
@@ -418,10 +488,20 @@ impl SessionCoordinator {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
 
+        if !self.platform.is_foreground() {
+            self.on_pause_lifecycle();
+            return Err(CoordinatorError::NoPendingPause);
+        }
+
         let pending = self
             .pending_pause
             .as_ref()
             .ok_or(CoordinatorError::NoPendingPause)?;
+
+        if pending.foreground_epoch != self.platform.foreground_epoch() {
+            self.on_pause_lifecycle();
+            return Err(CoordinatorError::NoPendingPause);
+        }
 
         if now.saturating_duration_since(pending.started_at) < DELIBERATE_PAUSE_DURATION {
             return Err(CoordinatorError::PauseNotElapsed);

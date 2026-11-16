@@ -14,7 +14,7 @@ use jni::objects::{GlobalRef, JObject, JValue};
 use jni::JavaVM;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use unscreen_core::{InstalledApp, LauncherNavEvent, PlatformError, PlatformServices, SessionId};
 
@@ -30,6 +30,9 @@ const LAUNCH_FLAGS: i32 = 0x10000000 | 0x00200000;
 /// Process-wide foreground lifecycle tracker synchronized via JNI hook.
 static IS_FOREGROUND: AtomicBool = AtomicBool::new(true);
 
+/// Monotonically increasing epoch counter incremented whenever `IS_FOREGROUND` transitions.
+static FOREGROUND_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Process-wide queue of launcher navigation and lifecycle events from `MainActivity`.
 static NAV_EVENTS: Mutex<VecDeque<LauncherNavEvent>> = Mutex::new(VecDeque::new());
 
@@ -44,15 +47,23 @@ pub fn nav_notify() -> &'static tokio::sync::Notify {
     NAV_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
-/// Enqueues a navigation/lifecycle event, capping the queue at `MAX_NAV_EVENTS`, and wakes listeners.
-fn push_nav_event(event: LauncherNavEvent) {
-    let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+/// Appends an event to the queue, dropping the oldest if capped at `MAX_NAV_EVENTS`.
+fn enqueue_nav_event_locked(queue: &mut VecDeque<LauncherNavEvent>, event: LauncherNavEvent) {
     if queue.len() >= MAX_NAV_EVENTS {
         queue.pop_front();
     }
     queue.push_back(event);
+}
+
+/// Enqueues a navigation/lifecycle event, capping the queue at `MAX_NAV_EVENTS`, and wakes listeners if foregrounded.
+fn push_nav_event(event: LauncherNavEvent) {
+    let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    enqueue_nav_event_locked(&mut queue, event);
+    let is_fg = IS_FOREGROUND.load(Ordering::Acquire);
     drop(queue);
-    nav_notify().notify_one();
+    if is_fg {
+        nav_notify().notify_one();
+    }
 }
 
 /// Internal error wrapper for Android JNI operations.
@@ -74,13 +85,22 @@ pub extern "system" fn Java_com_unscreen_MainActivity_nativeSetForeground(
     foreground: jni::sys::jboolean,
 ) {
     let is_fg = foreground != 0;
+    let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     let prev = IS_FOREGROUND.swap(is_fg, Ordering::AcqRel);
     if prev != is_fg {
-        push_nav_event(if is_fg {
-            LauncherNavEvent::Resume
-        } else {
-            LauncherNavEvent::Pause
-        });
+        FOREGROUND_EPOCH.fetch_add(1, Ordering::AcqRel);
+        enqueue_nav_event_locked(
+            &mut queue,
+            if is_fg {
+                LauncherNavEvent::Resume
+            } else {
+                LauncherNavEvent::Pause
+            },
+        );
+    }
+    drop(queue);
+    if is_fg {
+        nav_notify().notify_one();
     }
 }
 
@@ -477,6 +497,17 @@ impl PlatformServices for AndroidPlatformServices {
         IS_FOREGROUND.load(Ordering::Acquire)
     }
 
+    fn foreground_epoch(&self) -> u64 {
+        FOREGROUND_EPOCH.load(Ordering::Acquire)
+    }
+
+    fn requeue_nav_event(&self, event: LauncherNavEvent) {
+        NAV_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_front(event);
+    }
+
     fn local_timezone_offset_secs(&self, epoch_secs: u64) -> i32 {
         let offset_res = with_env_and_context(|env, _context| {
             let tz_class = jcall(env, |e| e.find_class("java/util/TimeZone"))?;
@@ -702,12 +733,13 @@ impl PlatformServices for AndroidPlatformServices {
         .map_err(|e| PlatformError::Launcher(format!("launch_app: {e}")))
     }
 
-    /// Pops the next queued navigation or lifecycle event, recovering poisoned locks safely.
+    /// Pops the next queued navigation or lifecycle event if foregrounded, recovering poisoned locks safely.
     fn poll_nav_event(&self) -> Option<LauncherNavEvent> {
-        NAV_EVENTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+        let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if !IS_FOREGROUND.load(Ordering::Acquire) {
+            return None;
+        }
+        queue.pop_front()
     }
 }
 

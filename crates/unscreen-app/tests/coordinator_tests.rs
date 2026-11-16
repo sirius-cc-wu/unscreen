@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use unscreen_app::coordinator::{CoordinatorError, LaunchOutcome, SessionCoordinator, ViewRoute};
 use unscreen_app::platform::DesktopMockPlatform;
+use unscreen_app::NavCoordinatorHost;
 use unscreen_core::{
     AppPolicy, DurationPreset, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent,
-    PlatformError, SessionRestoreResult, SessionState, SessionTickResult,
+    PlatformError, PlatformServices, SessionRestoreResult, SessionState, SessionTickResult,
 };
 
 #[test]
@@ -395,7 +396,21 @@ fn test_launcher_oc_l1_refresh_installed_apps_sorts_and_preserves_on_error() {
     ]);
 
     let mut coord = SessionCoordinator::new(store, platform.clone());
-    coord.refresh_installed_apps().expect("refresh succeeds");
+    assert!(coord.installed_apps().is_empty());
+
+    // query_sorted_installed_apps returns sorted apps without mutating coord.installed_apps()
+    let sorted = coord.query_sorted_installed_apps().expect("query succeeds");
+    assert!(coord.installed_apps().is_empty());
+    assert_eq!(
+        sorted
+            .as_slice()
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "Camera", "YouTube"]
+    );
+
+    coord.apply_sorted_installed_apps(sorted);
 
     let labels: Vec<&str> = coord
         .installed_apps()
@@ -406,7 +421,7 @@ fn test_launcher_oc_l1_refresh_installed_apps_sorts_and_preserves_on_error() {
 
     // On platform error, previous installed_apps is preserved
     platform.set_fail_launcher(true);
-    let err = coord.refresh_installed_apps();
+    let err = coord.query_sorted_installed_apps();
     assert!(matches!(
         err,
         Err(CoordinatorError::Platform(PlatformError::Launcher(_)))
@@ -431,7 +446,8 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
     platform.set_installed_apps(vec![youtube.clone(), camera.clone(), alpha.clone()]);
 
     let mut coord = SessionCoordinator::new(store.clone(), platform.clone());
-    coord.refresh_installed_apps().expect("refresh");
+    let sorted = coord.query_sorted_installed_apps().expect("refresh");
+    coord.apply_sorted_installed_apps(sorted);
 
     // Empty / whitespace package names are rejected
     assert!(matches!(
@@ -483,7 +499,8 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
     );
 
     // Start focus session: Distracting apps are hard-hidden & policy changes / ManageApps blocked
-    restarted.refresh_installed_apps().expect("refresh");
+    let sorted = restarted.query_sorted_installed_apps().expect("refresh");
+    restarted.apply_sorted_installed_apps(sorted);
     restarted
         .start_session(DurationPreset::TenMinutes, 1_000_000)
         .expect("start session");
@@ -719,4 +736,338 @@ fn test_launcher_oc_l5b_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
     let res = restored.restore_on_launch(3100).expect("restore");
     assert!(matches!(res, SessionRestoreResult::Resumed(_)));
     assert_eq!(restored.current_route(), ViewRoute::Home);
+}
+
+#[test]
+fn test_should_apply_nav_event_noop_and_active_transitions() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
+
+    let mut coord = SessionCoordinator::new(store, platform);
+    coord
+        .set_app_policy("com.youtube", AppPolicy::Distracting)
+        .expect("mark distracting");
+
+    // On Home route with no pending pause, no friction dialog, no active/completed session:
+    assert_eq!(coord.current_route(), ViewRoute::Home);
+    assert!(coord.pending_pause().is_none());
+    assert!(!coord.friction_dialog_open());
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Home));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Back));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+
+    // Completed session on Home: Back returns true (to dismiss), Home returns false
+    coord
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start");
+    coord.tick(1600).expect("complete");
+    assert!(coord.completed_session().is_some());
+    assert_eq!(coord.current_route(), ViewRoute::Home);
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Home));
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+
+    coord.dismiss_completion().expect("dismiss");
+
+    // Modal open: both Home and Back return true; Pause and Resume return false
+    coord.set_friction_dialog_open(true);
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    coord.set_friction_dialog_open(false);
+
+    // Sub-route navigation: Home and Back return true; Pause and Resume return false
+    for route in [ViewRoute::AllApps, ViewRoute::ManageApps, ViewRoute::History] {
+        coord.navigate_to(route).expect("nav subroute");
+        assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
+        assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
+        assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
+        assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    }
+
+    // Deliberate pause: Pause, Home, Back return true; Resume returns false
+    coord
+        .request_app_launch(youtube, Instant::now())
+        .expect("launch");
+    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
+    assert!(coord.pending_pause().is_some());
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Pause));
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+}
+
+#[test]
+fn test_backgrounded_poll_nav_event_gating() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let coord = SessionCoordinator::new(store, platform.clone());
+
+    // Initially foregrounded
+    assert!(coord.is_foreground());
+
+    // Transition to background
+    platform.set_foreground(false);
+    assert!(!coord.is_foreground());
+
+    // Queue events while backgrounded
+    platform.push_nav_event(LauncherNavEvent::Pause);
+    platform.push_nav_event(LauncherNavEvent::Home);
+
+    // Backgrounded poll returns None even though events are queued
+    assert_eq!(coord.poll_nav_event(), None);
+    assert_eq!(coord.poll_nav_event(), None);
+
+    // Transition back to foreground
+    platform.set_foreground(true);
+    assert!(coord.is_foreground());
+
+    // Now events are drained in FIFO order
+    assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Pause));
+    assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Home));
+    assert_eq!(coord.poll_nav_event(), None);
+
+    // Requeuing an unhandled event pushes it ahead of other events
+    platform.push_nav_event(LauncherNavEvent::Home);
+    coord.requeue_nav_event(LauncherNavEvent::Back);
+    assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Back));
+    assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Home));
+    assert_eq!(coord.poll_nav_event(), None);
+}
+
+#[test]
+fn test_foreground_continuity_and_epoch_in_confirm_deliberate_pause() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
+
+    let mut coord = SessionCoordinator::new(store.clone(), platform.clone());
+    coord
+        .set_app_policy("com.youtube", AppPolicy::Distracting)
+        .expect("mark distracting");
+
+    // 1. Returns BlockedDuringFocus when active_session is running
+    coord
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start");
+    let err = coord.confirm_deliberate_pause(Instant::now());
+    assert!(matches!(err, Err(CoordinatorError::BlockedDuringFocus)));
+    coord.abandon(1050).expect("abandon");
+
+    // 2. Returns NoPendingPause and clears pending_pause when platform is backgrounded
+    let t0 = Instant::now();
+    coord
+        .request_app_launch(youtube.clone(), t0)
+        .expect("pause");
+    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
+    assert!(coord.pending_pause().is_some());
+
+    platform.set_foreground(false);
+    assert_eq!(coord.pause_remaining_secs(t0 + Duration::from_secs(6)), None);
+    let bg_err = coord.confirm_deliberate_pause(t0 + Duration::from_secs(6));
+    assert!(matches!(bg_err, Err(CoordinatorError::NoPendingPause)));
+    assert!(coord.pending_pause().is_none());
+    assert_eq!(coord.current_route(), ViewRoute::AllApps);
+
+    // 3. Invalidation across background -> foreground cycle via foreground_epoch
+    // (without polling or draining nav events)
+    platform.set_foreground(true);
+    let t1 = Instant::now();
+    coord
+        .request_app_launch(youtube.clone(), t1)
+        .expect("pause 2");
+    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
+    assert!(coord.pending_pause().is_some());
+    assert_eq!(coord.pause_remaining_secs(t1), Some(5));
+
+    // Background and restore foreground: increments foreground_epoch twice
+    platform.set_foreground(false);
+    platform.set_foreground(true);
+
+    // Even though now is past 5s, epoch mismatch causes pause_remaining_secs to return None
+    assert_eq!(coord.pause_remaining_secs(t1 + Duration::from_secs(6)), None);
+
+    // confirm_deliberate_pause returns NoPendingPause and aborts the pause
+    let stale_err = coord.confirm_deliberate_pause(t1 + Duration::from_secs(6));
+    assert!(matches!(stale_err, Err(CoordinatorError::NoPendingPause)));
+    assert!(coord.pending_pause().is_none());
+    assert_eq!(coord.current_route(), ViewRoute::AllApps);
+
+    // 4. Calling set_foreground(true) when already foregrounded leaves epoch unchanged
+    // and preserves active deliberate pause countdown and confirmation
+    let t2 = Instant::now();
+    coord
+        .request_app_launch(youtube, t2)
+        .expect("pause 3");
+    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
+    let epoch_before = platform.foreground_epoch();
+    platform.set_foreground(true);
+    assert_eq!(platform.foreground_epoch(), epoch_before);
+    assert_eq!(coord.pause_remaining_secs(t2), Some(5));
+    let ok = coord.confirm_deliberate_pause(t2 + Duration::from_secs(5));
+    assert!(ok.is_ok());
+    assert_eq!(coord.current_route(), ViewRoute::Home);
+}
+
+#[test]
+fn test_should_tick_edge_detection_and_foreground_guard() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+
+    // 1. Returns false when no active session exists
+    assert!(!coord.should_tick(1000));
+
+    // 2. Start 10-minute session at epoch 1000 (ends at 1600)
+    coord
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start");
+
+    // 3. Returns false when backgrounded, even if tick would complete or decrement
+    platform.set_foreground(false);
+    assert!(!coord.should_tick(1001));
+    assert!(!coord.should_tick(1600));
+
+    platform.set_foreground(true);
+
+    // 4. Returns false if remaining seconds would not change
+    coord.tick(1000).expect("tick");
+    assert!(!coord.should_tick(1000));
+
+    // 5. Returns true when foregrounded and remaining seconds will change
+    assert!(coord.should_tick(1001));
+
+    // 6. Returns true when session completes
+    assert!(coord.should_tick(1600));
+}
+
+struct ObservableHost {
+    coord: SessionCoordinator,
+    write_count: usize,
+}
+
+impl ObservableHost {
+    fn new(coord: SessionCoordinator) -> Self {
+        Self {
+            coord,
+            write_count: 0,
+        }
+    }
+}
+
+impl NavCoordinatorHost for ObservableHost {
+    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R {
+        f(&self.coord)
+    }
+
+    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R {
+        self.write_count += 1;
+        f(&mut self.coord)
+    }
+}
+
+#[test]
+fn test_oc_l9_coalesced_resume_refresh_observable_writes() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let alpha = sample_app("com.example.alpha", "Main", "alpha");
+    let camera = sample_app("com.example.camera", "Main", "Camera");
+    platform.set_installed_apps(vec![alpha.clone(), camera.clone()]);
+
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+    let sorted = coord.query_sorted_installed_apps().expect("query");
+    coord.apply_sorted_installed_apps(sorted);
+
+    let mut host = ObservableHost::new(coord);
+
+    // Case a.1: Multiple Resume events with unchanged app list trigger 0 writes
+    platform.push_nav_event(LauncherNavEvent::Resume);
+    platform.push_nav_event(LauncherNavEvent::Resume);
+    platform.push_nav_event(LauncherNavEvent::Resume);
+
+    unscreen_app::reconcile_nav_wakeup(&mut host, 1000);
+    assert_eq!(
+        host.write_count, 0,
+        "No writes should occur when app list did not change"
+    );
+
+    // Case a.2: Multiple Resume events with new app list trigger exactly 1 write
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    platform.set_installed_apps(vec![alpha, camera, youtube]);
+    platform.push_nav_event(LauncherNavEvent::Resume);
+    platform.push_nav_event(LauncherNavEvent::Resume);
+
+    host.write_count = 0;
+    unscreen_app::reconcile_nav_wakeup(&mut host, 1000);
+    assert_eq!(
+        host.write_count, 1,
+        "Exactly 1 write should occur across multiple Resume events"
+    );
+    assert_eq!(host.coord.installed_apps().len(), 3);
+}
+
+#[test]
+fn test_oc_l9_mid_drain_backgrounding_requeues_and_breaks_with_zero_writes() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
+    let mut host = ObservableHost::new(coord);
+
+    // When backgrounded, queuing events and running reconcile_nav_wakeup produces 0 writes
+    platform.set_foreground(false);
+    platform.push_nav_event(LauncherNavEvent::Home);
+    platform.push_nav_event(LauncherNavEvent::Back);
+
+    unscreen_app::reconcile_nav_wakeup(&mut host, 1000);
+    assert_eq!(
+        host.write_count, 0,
+        "Zero writes should occur while backgrounded"
+    );
+
+    // Once restored to foreground, events are processed
+    platform.set_foreground(true);
+    unscreen_app::reconcile_nav_wakeup(&mut host, 1000);
+    assert!(host.write_count >= 1);
+    assert_eq!(host.coord.current_route(), ViewRoute::Home);
+}
+
+#[test]
+fn test_oc_l9_resume_back_tick_coalescing_preserves_completion_view() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+    coord
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start session"); // target_end = 1600
+
+    let mut host = ObservableHost::new(coord);
+
+    // Batch [Resume, Back] arriving right at session expiration (1600s).
+    // Because Back is drained before post-drain tick completes the session,
+    // Back does NOT dismiss the completion screen, preserving CompletionView.
+    platform.push_nav_event(LauncherNavEvent::Resume);
+    platform.push_nav_event(LauncherNavEvent::Back);
+
+    unscreen_app::reconcile_nav_wakeup(&mut host, 1600);
+
+    assert!(
+        host.coord.completed_session().is_some(),
+        "CompletionView must be preserved"
+    );
+    assert_eq!(host.coord.current_route(), ViewRoute::Home);
 }
