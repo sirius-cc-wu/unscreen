@@ -260,11 +260,9 @@ impl WebviewInstance {
                     shared
                         .pending_ipcs
                         .lock()
-                        .unwrap()
-                        .push_back((window_id, msg.clone()));
-                    _ = shared
-                        .proxy
-                        .send_event(UserWindowEvent::Ipc { id: window_id, msg });
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push_back((window_id, msg));
+                    _ = shared.proxy.send_event(UserWindowEvent::Ipc);
                 }
             }
         };

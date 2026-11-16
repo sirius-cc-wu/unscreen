@@ -34,12 +34,6 @@ impl EditResponder for wry::RequestAsyncResponder {
     }
 }
 
-impl EditResponder for Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send> {
-    fn respond(self, response: wry::http::Response<Vec<u8>>) {
-        (self)(response);
-    }
-}
-
 fn respond_noop<R: EditResponder>(responder: R) {
     responder.respond(wry::http::Response::new(Vec::new()));
 }
@@ -78,21 +72,6 @@ struct WryQueueInner<R: EditResponder> {
     mutation_state: MutationState,
 }
 
-impl<R: EditResponder> Default for WryQueueInner<R> {
-    fn default() -> Self {
-        Self {
-            edit_queue: VecDeque::new(),
-            edit_responder: None,
-            waiting_for_edits_flushed: Vec::new(),
-            edits_in_progress: false,
-            suspended: false,
-            edits_sent_at: None,
-            stall_timeout: Duration::from_secs(2),
-            mutation_state: MutationState::default(),
-        }
-    }
-}
-
 impl<R: EditResponder> Drop for WryQueueInner<R> {
     fn drop(&mut self) {
         if let Some(responder) = self.edit_responder.take() {
@@ -121,7 +100,10 @@ impl<R: EditResponder> WryQueue<R> {
 
     /// Handle an incoming `/__edits` request from the webview interpreter.
     pub fn handle_request(&self, responder: R) {
-        let mut myself = self.inner.write().unwrap();
+        let mut myself = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(prev) = myself.edit_responder.take() {
             respond_noop(prev);
         }
@@ -148,24 +130,20 @@ impl<R: EditResponder> WryQueue<R> {
         &self,
         f: impl FnOnce(&mut MutationState) -> O,
     ) -> O {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut inner.mutation_state)
     }
 
     /// Send a list of mutations to the webview.
     pub fn send_edits(&self) {
-        let mut myself = self.inner.write().unwrap();
+        let mut myself = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let serialized_edits = myself.mutation_state.export_memory();
-        Self::send_edits_bytes_locked(&mut myself, serialized_edits);
-    }
-
-    /// Enqueue or immediately flush pre-serialized DOM edit bytes.
-    pub fn send_edits_bytes(&self, serialized_edits: Vec<u8>) {
-        let mut myself = self.inner.write().unwrap();
-        Self::send_edits_bytes_locked(&mut myself, serialized_edits);
-    }
-
-    fn send_edits_bytes_locked(myself: &mut WryQueueInner<R>, serialized_edits: Vec<u8>) {
         // There are pending edits that need to be applied to the webview before we run futures
         myself.edits_in_progress = true;
         myself.edits_sent_at = (!myself.suspended).then(Instant::now);
@@ -183,12 +161,18 @@ impl<R: EditResponder> WryQueue<R> {
 
     /// Return `true` while the webview lifecycle is suspended.
     pub fn is_suspended(&self) -> bool {
-        self.inner.read().unwrap().suspended
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .suspended
     }
 
     /// Mark the queue as suspended and release any parked responder with an empty 200 OK response.
     pub fn handle_suspended(&self) {
-        let mut myself = self.inner.write().unwrap();
+        let mut myself = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         myself.suspended = true;
         myself.edits_sent_at = None;
         if let Some(responder) = myself.edit_responder.take() {
@@ -198,7 +182,10 @@ impl<R: EditResponder> WryQueue<R> {
 
     /// Resume the queue, returning `true` if it was suspended or an in-flight edit had stalled.
     pub fn handle_resumed(&self) -> bool {
-        let mut myself = self.inner.write().unwrap();
+        let mut myself = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let was_suspended = myself.suspended;
         let stalled = myself
             .edits_sent_at
@@ -224,7 +211,10 @@ impl<R: EditResponder> WryQueue<R> {
 
     /// Wait until all pending edits have been rendered in the webview.
     pub fn poll_edits_flushed(&self, cx: &mut std::task::Context<'_>) -> EditsFlushStatus {
-        let mut myself = self.inner.write().unwrap();
+        let mut myself = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !myself.edits_in_progress {
             return EditsFlushStatus::Ready {
                 recovered_stall: false,

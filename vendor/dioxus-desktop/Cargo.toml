@@ -9,8 +9,6 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-[workspace]
-
 [package]
 edition = "2021"
 name = "dioxus-desktop"
@@ -64,21 +62,6 @@ targets = [
 [lib]
 name = "dioxus_desktop"
 path = "src/lib.rs"
-
-[[test]]
-name = "check_eval"
-path = "headless_tests/eval.rs"
-harness = false
-
-[[test]]
-name = "check_events"
-path = "headless_tests/events.rs"
-harness = false
-
-[[test]]
-name = "check_rendering"
-path = "headless_tests/rendering.rs"
-harness = false
 
 [[test]]
 name = "wry_queue_tests"

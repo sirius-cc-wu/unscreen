@@ -100,7 +100,7 @@ pub fn launch_virtual_dom_blocking(virtual_dom: VirtualDom, mut desktop_config: 
                     }
                 }
 
-                UserWindowEvent::Ipc { .. } => app.drain_pending_ipcs(),
+                UserWindowEvent::Ipc => app.drain_pending_ipcs(),
             },
             _ => {}
         }

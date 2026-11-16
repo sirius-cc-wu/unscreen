@@ -312,7 +312,11 @@ impl App {
 
     pub(crate) fn drain_pending_ipcs(&mut self) {
         let pending: Vec<(WindowId, IpcMessage)> = {
-            let mut guard = self.shared.pending_ipcs.lock().unwrap();
+            let mut guard = self
+                .shared
+                .pending_ipcs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.drain(..).collect()
         };
         for (id, msg) in pending {

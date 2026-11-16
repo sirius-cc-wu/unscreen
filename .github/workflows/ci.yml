@@ -35,19 +35,19 @@ jobs:
       - name: Check Formatting
         run: |
           cargo fmt --check
-          cargo fmt --manifest-path vendor/dioxus-desktop/Cargo.toml --check
+          rustfmt --edition 2021 --check vendor/dioxus-desktop/build.rs vendor/dioxus-desktop/src/*.rs vendor/dioxus-desktop/tests/*.rs
 
       - name: Run Workspace Tests
         run: |
           cargo test --workspace
-          cargo test --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --test wry_queue_tests
+          cargo test -p dioxus-desktop --test wry_queue_tests
 
       - name: Host Clippy
         env:
           RUSTFLAGS: -D warnings
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --lib --test wry_queue_tests -- -D warnings
+          cargo clippy -p dioxus-desktop --all-targets -- -D warnings
 
       - name: Android Target Clippy
         env:
