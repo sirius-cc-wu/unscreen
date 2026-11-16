@@ -82,66 +82,50 @@ In `module_loader` (`protocol.rs:179-198`), inject raw JS inside the existing `<
 ### 2.2 `WryQueue`, `WebviewInstance`, `App`, and `launch.rs` (`vendor/dioxus-desktop/src/`)
 - **`edits.rs`:**
   - Import `std::time::{Duration, Instant};`.
-  - Define `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub(crate) enum EditsFlushStatus { Ready { recovered_stall: bool }, Pending { needs_kick: bool } }`.
-  - Define internal responder wrapper:
+  - Define `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum EditsFlushStatus { Ready { recovered_stall: bool }, Pending { needs_kick: bool } }`.
+  - Define pure Dependency Injection trait (zero `#[cfg(test)]` in `src/`):
     ```rust
-    pub(crate) enum EditResponder {
-        Wry(wry::RequestAsyncResponder),
-        #[cfg(test)]
-        Test(Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send>),
+    pub trait EditResponder: Send + 'static {
+        fn respond(self, response: wry::http::Response<Vec<u8>>);
     }
     ```
-    with `respond(self, response: wry::http::Response<Vec<u8>>)` and `fn respond_noop(responder: EditResponder)` returning `wry::http::Response::new(Vec::new())` (`200 OK`, `0` bytes) so `wry::android`'s `rx.recv().unwrap()` never panics.
-  - Store `edit_responder: Option<EditResponder>`, `suspended: bool`, and `edits_sent_at: Option<Instant>` in `WryQueueInner` (`Default` sets `None`, `false`, `None`).
-  - Implement `Drop for WryQueueInner` to drain `self.edit_responder.take()` via `respond_noop`.
+    implemented for `wry::RequestAsyncResponder` and `Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send>`.
+  - Parameterize `pub struct WryQueue<R: EditResponder = wry::RequestAsyncResponder>` (and `WryQueueInner<R: EditResponder>`) with `stall_timeout: Duration` (defaulting to `Duration::from_secs(2)` in `Default`, plus `pub fn with_stall_timeout(stall_timeout: Duration) -> Self` for pure DI testing without test backdoors).
+  - Define `fn respond_noop<R: EditResponder>(responder: R)` returning `wry::http::Response::new(Vec::new())` (`200 OK`, `0` bytes) so `wry::android`'s `rx.recv().unwrap()` never panics.
+  - Store `edit_responder: Option<R>`, `suspended: bool`, and `edits_sent_at: Option<Instant>` in `WryQueueInner<R>`.
+  - Implement `Drop for WryQueueInner<R>` to drain `self.edit_responder.take()` via `respond_noop`.
   - Remove the unused private `fn edits_in_progress(&self) -> bool` (avoiding `dead_code` warnings under `-D warnings`).
-  - Keep `pub fn handle_request(&self, responder: wry::RequestAsyncResponder)` delegating to `self.handle_request_inner(EditResponder::Wry(responder))`:
+  - Keep `pub fn handle_request(&self, responder: R)` (generic over `R: EditResponder`):
     - If `myself.edit_responder.take()` is `Some(prev)`, call `respond_noop(prev)` before proceeding.
     - If `myself.suspended`: immediately call `respond_noop(responder)` and return (never pop `edit_queue` or park a responder while suspended).
     - If `myself.edit_queue.pop_back()` is `Some(bytes)`: set `myself.edits_sent_at = Some(Instant::now())` and `responder.respond(wry::http::Response::new(bytes))`.
     - Else (`edit_queue` is empty): drain and wake `myself.waiting_for_edits_flushed`, set `myself.edits_in_progress = false`, `myself.edits_sent_at = None`, and `myself.edit_responder = Some(responder)`.
-  - In `send_edits(&self)`:
+  - In `pub fn send_edits(&self)` (and `send_edits_bytes(&self, serialized_edits: Vec<u8>)` or `with_mutation_state_mut` for pure integration testing):
     - Export `serialized_edits = myself.mutation_state.export_memory()`.
     - Set `myself.edits_in_progress = true` and `myself.edits_sent_at = (!myself.suspended).then(Instant::now)`.
     - If `myself.suspended`: release any `if let Some(prev) = myself.edit_responder.take() { respond_noop(prev); }` and call `myself.edit_queue.push_front(serialized_edits)`.
     - Else (`!myself.suspended`): `if let Some(responder) = myself.edit_responder.take() { responder.respond(wry::http::Response::new(serialized_edits)); } else { myself.edit_queue.push_front(serialized_edits); }`.
-  - Add `pub(crate) fn is_suspended(&self) -> bool` returning `self.inner.read().unwrap().suspended`.
-  - Add `pub(crate) fn handle_suspended(&self)`:
+  - Add `pub fn is_suspended(&self) -> bool` returning `self.inner.read().unwrap().suspended`.
+  - Add `pub fn handle_suspended(&self)`:
     - Set `myself.suspended = true`, `myself.edits_sent_at = None`, and release any `myself.edit_responder.take()` via `respond_noop` (leaving `edit_queue` intact).
-  - Add `pub(crate) fn handle_resumed(&self) -> bool`:
-    - Determine `was_suspended = myself.suspended` and `stalled = myself.edits_sent_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2))`.
+  - Add `pub fn handle_resumed(&self) -> bool`:
+    - Determine `was_suspended = myself.suspended` and `stalled = myself.edits_sent_at.is_some_and(|t| t.elapsed() >= myself.stall_timeout)`.
     - Set `myself.suspended = false`.
     - If `was_suspended || stalled`: release any `myself.edit_responder.take()` via `respond_noop`; if `myself.edit_queue.is_empty()`, drain and wake `myself.waiting_for_edits_flushed`, set `myself.edits_in_progress = false`, `myself.edits_sent_at = None`; if `!myself.edit_queue.is_empty()`, keep `edits_in_progress = true` and set `myself.edits_sent_at = Some(Instant::now())`.
     - Return `was_suspended || stalled`.
-  - Update `pub(crate) fn poll_edits_flushed(&self, cx: &mut std::task::Context<'_>) -> EditsFlushStatus`:
+  - Update `pub fn poll_edits_flushed(&self, cx: &mut std::task::Context<'_>) -> EditsFlushStatus`:
     - If `!myself.edits_in_progress`, return `EditsFlushStatus::Ready { recovered_stall: false }`.
-    - If `!myself.suspended && myself.edits_sent_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2))`:
+    - If `!myself.suspended && myself.edits_sent_at.is_some_and(|t| t.elapsed() >= myself.stall_timeout)`:
       - Always release any `myself.edit_responder.take()` via `respond_noop`.
       - If `myself.edit_queue.is_empty()`: drain and wake `myself.waiting_for_edits_flushed`, set `myself.edits_in_progress = false`, `myself.edits_sent_at = None`, and return `EditsFlushStatus::Ready { recovered_stall: true }`.
       - Else (`!myself.edit_queue.is_empty()`): keep `myself.edits_in_progress = true`, reset `myself.edits_sent_at = Some(Instant::now())`, push `cx.waker().clone()` to `myself.waiting_for_edits_flushed`, and return `EditsFlushStatus::Pending { needs_kick: true }`.
     - Otherwise push `cx.waker().clone()` to `waiting_for_edits_flushed` and return `EditsFlushStatus::Pending { needs_kick: false }`.
-  - Add `#[cfg(test)] mod tests` in `vendor/dioxus-desktop/src/edits.rs` using `EditResponder::Test` to verify:
-    1. `respond_noop` release on duplicate `handle_request`, `send_edits` while suspended (seeding `inner.write().unwrap().edit_responder = Some(EditResponder::Test(...))` and `suspended = true` directly to exercise defensive branches), `handle_suspended`, `handle_resumed` (with `edit_responder` and `suspended = true` seeded), and `Drop for WryQueueInner`.
-    2. `handle_request` returns `respond_noop` and does not pop `edit_queue` while `suspended == true`.
-    3. `handle_resumed` clears `edits_in_progress` when `edit_queue.is_empty()`, keeps `edits_in_progress = true` when `!edit_queue.is_empty()`, and does not clobber fresh `< 2s` in-flight edits when `!suspended`.
-    4. `poll_edits_flushed` 2s stall watchdog (backdating `edits_sent_at` by `Duration::from_secs(3)`) returns `Ready { recovered_stall: true }` when `edit_queue` is empty and `Pending { needs_kick: true }` when `!edit_queue.is_empty()`.
-- **`webview.rs`:**
-  - Import `edits::{EditsFlushStatus, WryQueue}` at line 7.
-  - Add `pub(crate) initialized: bool` to `WebviewInstance` (initialized `false` in `WebviewInstance::new`, set `true` in `App::handle_initialize_msg`).
-  - Add `pub fn kick_edit_loop(&self)` calling `_ = self.desktop_context.webview.evaluate_script("if (window.interpreter && window.interpreter.handleResume) { window.interpreter.handleResume(true); }");`.
-  - Add `pub fn handle_suspended(&self)` calling `self.edits.wry_queue.handle_suspended()`.
-  - Add `pub fn handle_resumed(&self)`: always run `let should_kick = self.edits.wry_queue.handle_resumed();` first (so `suspended` clears even if `!self.initialized`), then `if self.initialized && should_kick { self.kick_edit_loop(); }`.
-  - In `poll_vdom(&mut self)`: guard entry with `if !self.initialized || self.edits.wry_queue.is_suspended() { return; }`, then match `self.edits.wry_queue.poll_edits_flushed(&mut cx)`:
-    - `EditsFlushStatus::Pending { needs_kick }`: if `needs_kick && self.initialized`, call `self.kick_edit_loop()`; `return;`.
-    - `EditsFlushStatus::Ready { recovered_stall }`: if `recovered_stall && self.initialized`, call `self.kick_edit_loop()`.
-- **`app.rs` & `launch.rs`:**
-  - Add `pub(crate) pending_ipcs: std::sync::Mutex<std::collections::VecDeque<(WindowId, IpcMessage)>>` to `SharedContext` (`app.rs:48-54`), pushed in `ipc_handler` (`webview.rs:258-260`) prior to `proxy.send_event(UserWindowEvent::Ipc { id: window_id, msg })` and drained via `App::drain_pending_ipcs(&mut self)` (using `pending_ipcs` directly or deduping `UserWindowEvent::Ipc` so each `IpcMessage` is processed once) in both `Event::UserEvent(UserWindowEvent::Ipc { .. })` and `#[cfg(target_os = "android")] Event::MainEventsCleared` before `app.poll_all_vdoms()`, guaranteeing `IpcMethod::Initialize` cannot be stranded behind `ALooper` `EventSource::Callback` coalescing at cold start.
-  - In `App::handle_initialize_msg` (`app.rs:285`), set `view.initialized = true;`.
-  - Add `App::poll_all_vdoms(&mut self)`: collect `let ids: Vec<WindowId> = self.webviews.iter().filter(|(_, w)| w.initialized && !w.edits.wry_queue.is_suspended()).map(|(id, _)| *id).collect();` and call `self.poll_vdom(id)` for each `id`.
-  - Add `App::handle_suspended(&self)`: call `webview.handle_suspended()` for all `self.webviews.values()`.
-  - Add `App::handle_resumed(&mut self)`: call `webview.handle_resumed()` for all `self.webviews.values()`, then `self.poll_all_vdoms()`.
-  - Add `App::handle_window_focused(&mut self, id: WindowId)`: if `let Some(webview) = self.webviews.get(&id)`, call `webview.handle_resumed()`, and if `webview.initialized && !webview.edits.wry_queue.is_suspended()`, call `self.poll_vdom(id)`.
-  - Wire `Event::Suspended => app.handle_suspended()`, `Event::Resumed => app.handle_resumed()`, `WindowEvent::Focused(true) => app.handle_window_focused(window_id)`, and `#[cfg(target_os = "android")] Event::MainEventsCleared => { app.drain_pending_ipcs(); app.poll_all_vdoms(); }` in `launch_virtual_dom_blocking`.
+  - Add integration tests in `vendor/dioxus-desktop/tests/wry_queue_tests.rs` (zero `#[cfg(test)]` in `src/edits.rs`) using `WryQueue<Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send>>::with_stall_timeout(Duration::from_millis(20))` to verify `respond_noop` release, `suspended` queue preservation, `handle_resumed` behavior, stall watchdog recovery (for empty and non-empty `edit_queue`), and `Drop`.
+- **`ipc.rs`, `webview.rs`, `app.rs` & `launch.rs`:**
+  - In `ipc.rs:69`, fix `pub(crate) fn method(&self) -> IpcMethod<'_>` (eliminating `mismatched_lifetime_syntaxes` warning under `-D warnings`).
+  - In `webview.rs`: import `edits::{EditsFlushStatus, WryQueue}`; add `pub(crate) initialized: bool` to `WebviewInstance` (`false` in `new`, `true` in `App::handle_initialize_msg`); add private `fn kick_edit_loop(&self)` (`_ = self.desktop_context.webview.evaluate_script(...)`), `pub(crate) fn handle_suspended(&self)`, and `pub(crate) fn handle_resumed(&self)` (`let should_kick = self.edits.wry_queue.handle_resumed(); if self.initialized && should_kick { self.kick_edit_loop(); }`); guard `poll_vdom(&mut self)` entry with `if !self.initialized || self.edits.wry_queue.is_suspended() { return; }`, matching `EditsFlushStatus`.
+  - In `app.rs`: gate `float_all`, `show_devtools`, and `connect_preserve_window_state_handler` with `#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]` (zero dead-code warnings on `aarch64-linux-android`).
+  - In `app.rs` & `launch.rs`: add `SharedContext::pending_ipcs` + `pub(crate) fn drain_pending_ipcs(&mut self)`; in `pub(crate) fn handle_initialize_msg(&mut self, id: WindowId)`, guard with `let Some(view) = self.webviews.get_mut(&id) else { return; }; if view.initialized { return; } view.initialized = true;`; add `pub(crate) fn poll_all_vdoms(&mut self)`, `pub(crate) fn handle_suspended(&self)`, `pub(crate) fn handle_resumed(&mut self)`, and `pub(crate) fn handle_window_focused(&mut self, id: WindowId)`; wire `Event::Suspended`, `Event::Resumed`, `WindowEvent::Focused(true)`, and `#[cfg(target_os = "android")] Event::MainEventsCleared => { app.drain_pending_ipcs(); app.poll_all_vdoms(); }`.
 
 ---
 
@@ -175,10 +159,10 @@ In `module_loader` (`protocol.rs:179-198`), inject raw JS inside the existing `<
 
 ## Verification Plan
 1. `cargo update -p dioxus-desktop` & `cargo tree -p unscreen-app -i dioxus-desktop` (verify local `vendor/dioxus-desktop` resolution).
-2. `cargo fmt --check`
-3. `cargo test --workspace` and `cargo test --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --lib && rm -f vendor/dioxus-desktop/Cargo.lock`
-4. `cargo clippy --workspace --all-targets -- -D warnings`
-5. `cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings`
+2. `cargo fmt --check` and `rustfmt --edition 2021 --check vendor/dioxus-desktop/src/edits.rs vendor/dioxus-desktop/tests/wry_queue_tests.rs`
+3. `cargo test --workspace` and `cargo test --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --test wry_queue_tests && rm -f vendor/dioxus-desktop/Cargo.lock`
+4. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` and `RUSTFLAGS="-D warnings" cargo clippy --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --all-targets -- -D warnings && rm -f vendor/dioxus-desktop/Cargo.lock`
+5. `RUSTFLAGS="-D warnings" cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings` (plus `.github/workflows/ci.yml` updated to run Clippy with `RUSTFLAGS="-D warnings"` and test `vendor/dioxus-desktop`).
 6. Build & install Android release APK:
    ```bash
    export WRY_ANDROID_PACKAGE=dev.dioxus.main
