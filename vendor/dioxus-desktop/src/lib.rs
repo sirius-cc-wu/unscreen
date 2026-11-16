@@ -10,7 +10,8 @@ mod assets;
 mod config;
 mod desktop_context;
 mod document;
-mod edits;
+/// DOM edit queue and responder abstraction.
+pub mod edits;
 mod element;
 mod event_handlers;
 mod events;

@@ -446,17 +446,17 @@ impl WebviewInstance {
         }
     }
 
-    pub fn kick_edit_loop(&self) {
+    fn kick_edit_loop(&self) {
         _ = self.desktop_context.webview.evaluate_script(
             "if (window.interpreter && window.interpreter.handleResume) { window.interpreter.handleResume(true); }",
         );
     }
 
-    pub fn handle_suspended(&self) {
+    pub(crate) fn handle_suspended(&self) {
         self.edits.wry_queue.handle_suspended();
     }
 
-    pub fn handle_resumed(&self) {
+    pub(crate) fn handle_resumed(&self) {
         let should_kick = self.edits.wry_queue.handle_resumed();
         if self.initialized && should_kick {
             self.kick_edit_loop();

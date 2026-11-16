@@ -7,43 +7,66 @@ use std::{
 
 use dioxus_interpreter_js::MutationState;
 
+/// Status returned by [`WryQueue::poll_edits_flushed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditsFlushStatus {
-    Ready { recovered_stall: bool },
-    Pending { needs_kick: bool },
+pub enum EditsFlushStatus {
+    /// All pending DOM edits have been flushed to the webview.
+    Ready {
+        /// `true` when readiness was recovered after the stall timeout elapsed.
+        recovered_stall: bool,
+    },
+    /// DOM edits are still waiting to be acknowledged by the webview.
+    Pending {
+        /// `true` when queued edits stalled and the webview edit loop should be kicked.
+        needs_kick: bool,
+    },
 }
 
-pub(crate) enum EditResponder {
-    Wry(wry::RequestAsyncResponder),
-    #[cfg(test)]
-    Test(Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send>),
+/// Sink for responding to `/__edits` long-poll requests from the webview interpreter.
+pub trait EditResponder: Send + 'static {
+    /// Deliver an HTTP response for a pending `/__edits` request.
+    fn respond(self, response: wry::http::Response<Vec<u8>>);
 }
 
-impl EditResponder {
+impl EditResponder for wry::RequestAsyncResponder {
     fn respond(self, response: wry::http::Response<Vec<u8>>) {
-        match self {
-            Self::Wry(responder) => responder.respond(response),
-            #[cfg(test)]
-            Self::Test(callback) => callback(response),
-        }
+        wry::RequestAsyncResponder::respond(self, response);
     }
 }
 
-fn respond_noop(responder: EditResponder) {
+impl EditResponder for Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send> {
+    fn respond(self, response: wry::http::Response<Vec<u8>>) {
+        (self)(response);
+    }
+}
+
+fn respond_noop<R: EditResponder>(responder: R) {
     responder.respond(wry::http::Response::new(Vec::new()));
 }
 
 /// This handles communication between the requests that the webview makes and the interpreter. The interpreter constantly makes long running requests to the webview to get any edits that should be made to the DOM almost like server side events.
 /// It will hold onto the requests until the interpreter is ready to handle them and hold onto any pending edits until a new request is made.
-#[derive(Default, Clone)]
-pub(crate) struct WryQueue {
-    inner: Arc<RwLock<WryQueueInner>>,
+pub struct WryQueue<R: EditResponder = wry::RequestAsyncResponder> {
+    inner: Arc<RwLock<WryQueueInner<R>>>,
 }
 
-#[derive(Default)]
-pub(crate) struct WryQueueInner {
+impl<R: EditResponder> Clone for WryQueue<R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<R: EditResponder> Default for WryQueue<R> {
+    fn default() -> Self {
+        Self::with_stall_timeout(Duration::from_secs(2))
+    }
+}
+
+struct WryQueueInner<R: EditResponder> {
     edit_queue: VecDeque<Vec<u8>>,
-    edit_responder: Option<EditResponder>,
+    edit_responder: Option<R>,
     // Stores any futures waiting for edits to be applied to the webview
     // NOTE: We don't use a Notify here because we need polling the notify to be cancel safe
     waiting_for_edits_flushed: Vec<Waker>,
@@ -51,10 +74,26 @@ pub(crate) struct WryQueueInner {
     edits_in_progress: bool,
     suspended: bool,
     edits_sent_at: Option<Instant>,
+    stall_timeout: Duration,
     mutation_state: MutationState,
 }
 
-impl Drop for WryQueueInner {
+impl<R: EditResponder> Default for WryQueueInner<R> {
+    fn default() -> Self {
+        Self {
+            edit_queue: VecDeque::new(),
+            edit_responder: None,
+            waiting_for_edits_flushed: Vec::new(),
+            edits_in_progress: false,
+            suspended: false,
+            edits_sent_at: None,
+            stall_timeout: Duration::from_secs(2),
+            mutation_state: MutationState::default(),
+        }
+    }
+}
+
+impl<R: EditResponder> Drop for WryQueueInner<R> {
     fn drop(&mut self) {
         if let Some(responder) = self.edit_responder.take() {
             respond_noop(responder);
@@ -62,12 +101,26 @@ impl Drop for WryQueueInner {
     }
 }
 
-impl WryQueue {
-    pub fn handle_request(&self, responder: wry::RequestAsyncResponder) {
-        self.handle_request_inner(EditResponder::Wry(responder));
+impl<R: EditResponder> WryQueue<R> {
+    /// Create a [`WryQueue`] with a custom stall-recovery timeout.
+    pub fn with_stall_timeout(stall_timeout: Duration) -> Self {
+        let inner = WryQueueInner {
+            edit_queue: VecDeque::new(),
+            edit_responder: None,
+            waiting_for_edits_flushed: Vec::new(),
+            edits_in_progress: false,
+            suspended: false,
+            edits_sent_at: None,
+            stall_timeout,
+            mutation_state: MutationState::default(),
+        };
+        Self {
+            inner: Arc::new(RwLock::new(inner)),
+        }
     }
 
-    fn handle_request_inner(&self, responder: EditResponder) {
+    /// Handle an incoming `/__edits` request from the webview interpreter.
+    pub fn handle_request(&self, responder: R) {
         let mut myself = self.inner.write().unwrap();
         if let Some(prev) = myself.edit_responder.take() {
             respond_noop(prev);
@@ -90,6 +143,7 @@ impl WryQueue {
         }
     }
 
+    /// Mutate the underlying [`MutationState`] while holding the queue write lock.
     pub fn with_mutation_state_mut<O: 'static>(
         &self,
         f: impl FnOnce(&mut MutationState) -> O,
@@ -98,10 +152,20 @@ impl WryQueue {
         f(&mut inner.mutation_state)
     }
 
-    /// Send a list of mutations to the webview
-    pub(crate) fn send_edits(&self) {
+    /// Send a list of mutations to the webview.
+    pub fn send_edits(&self) {
         let mut myself = self.inner.write().unwrap();
         let serialized_edits = myself.mutation_state.export_memory();
+        Self::send_edits_bytes_locked(&mut myself, serialized_edits);
+    }
+
+    /// Enqueue or immediately flush pre-serialized DOM edit bytes.
+    pub fn send_edits_bytes(&self, serialized_edits: Vec<u8>) {
+        let mut myself = self.inner.write().unwrap();
+        Self::send_edits_bytes_locked(&mut myself, serialized_edits);
+    }
+
+    fn send_edits_bytes_locked(myself: &mut WryQueueInner<R>, serialized_edits: Vec<u8>) {
         // There are pending edits that need to be applied to the webview before we run futures
         myself.edits_in_progress = true;
         myself.edits_sent_at = (!myself.suspended).then(Instant::now);
@@ -117,11 +181,13 @@ impl WryQueue {
         }
     }
 
-    pub(crate) fn is_suspended(&self) -> bool {
+    /// Return `true` while the webview lifecycle is suspended.
+    pub fn is_suspended(&self) -> bool {
         self.inner.read().unwrap().suspended
     }
 
-    pub(crate) fn handle_suspended(&self) {
+    /// Mark the queue as suspended and release any parked responder with an empty 200 OK response.
+    pub fn handle_suspended(&self) {
         let mut myself = self.inner.write().unwrap();
         myself.suspended = true;
         myself.edits_sent_at = None;
@@ -130,12 +196,13 @@ impl WryQueue {
         }
     }
 
-    pub(crate) fn handle_resumed(&self) -> bool {
+    /// Resume the queue, returning `true` if it was suspended or an in-flight edit had stalled.
+    pub fn handle_resumed(&self) -> bool {
         let mut myself = self.inner.write().unwrap();
         let was_suspended = myself.suspended;
         let stalled = myself
             .edits_sent_at
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+            .is_some_and(|t| t.elapsed() >= myself.stall_timeout);
         myself.suspended = false;
         if was_suspended || stalled {
             if let Some(responder) = myself.edit_responder.take() {
@@ -155,8 +222,8 @@ impl WryQueue {
         was_suspended || stalled
     }
 
-    /// Wait until all pending edits have been rendered in the webview
-    pub(crate) fn poll_edits_flushed(&self, cx: &mut std::task::Context<'_>) -> EditsFlushStatus {
+    /// Wait until all pending edits have been rendered in the webview.
+    pub fn poll_edits_flushed(&self, cx: &mut std::task::Context<'_>) -> EditsFlushStatus {
         let mut myself = self.inner.write().unwrap();
         if !myself.edits_in_progress {
             return EditsFlushStatus::Ready {
@@ -167,7 +234,7 @@ impl WryQueue {
         if !myself.suspended
             && myself
                 .edits_sent_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+                .is_some_and(|t| t.elapsed() >= myself.stall_timeout)
         {
             if let Some(responder) = myself.edit_responder.take() {
                 respond_noop(responder);
@@ -191,202 +258,5 @@ impl WryQueue {
 
         myself.waiting_for_edits_flushed.push(cx.waker().clone());
         EditsFlushStatus::Pending { needs_kick: false }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex,
-    };
-    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-
-    fn noop_waker() -> Waker {
-        fn clone(_: *const ()) -> RawWaker {
-            RawWaker::new(std::ptr::null(), &VTABLE)
-        }
-        fn wake(_: *const ()) {}
-        fn wake_by_ref(_: *const ()) {}
-        fn drop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-    }
-
-    fn test_responder(
-        log: Arc<Mutex<Vec<Vec<u8>>>>,
-    ) -> EditResponder {
-        EditResponder::Test(Box::new(move |resp| {
-            log.lock().unwrap().push(resp.into_body());
-        }))
-    }
-
-    #[test]
-    fn duplicate_handle_request_releases_previous_responder_with_noop() {
-        let queue = WryQueue::default();
-        let responses = Arc::new(Mutex::new(Vec::new()));
-
-        queue.handle_request_inner(test_responder(responses.clone()));
-        assert!(responses.lock().unwrap().is_empty());
-
-        queue.handle_request_inner(test_responder(responses.clone()));
-        assert_eq!(responses.lock().unwrap().as_slice(), &[Vec::<u8>::new()]);
-
-        drop(queue);
-        assert_eq!(
-            responses.lock().unwrap().as_slice(),
-            &[Vec::<u8>::new(), Vec::<u8>::new()]
-        );
-    }
-
-    #[test]
-    fn send_edits_while_suspended_releases_seeded_responder_with_noop() {
-        let queue = WryQueue::default();
-        let responses = Arc::new(Mutex::new(Vec::new()));
-
-        {
-            let mut inner = queue.inner.write().unwrap();
-            inner.suspended = true;
-            inner.edit_responder = Some(test_responder(responses.clone()));
-        }
-
-        queue.send_edits();
-
-        assert_eq!(responses.lock().unwrap().as_slice(), &[Vec::<u8>::new()]);
-        let inner = queue.inner.read().unwrap();
-        assert!(inner.edit_responder.is_none());
-        assert_eq!(inner.edit_queue.len(), 1);
-        assert!(inner.edits_in_progress);
-        assert!(inner.edits_sent_at.is_none());
-    }
-
-    #[test]
-    fn handle_suspended_and_resumed_release_responder_and_preserve_queue() {
-        let queue = WryQueue::default();
-        let responses = Arc::new(Mutex::new(Vec::new()));
-
-        // Park a responder while active, then suspend -> respond_noop called
-        queue.handle_request_inner(test_responder(responses.clone()));
-        queue.handle_suspended();
-        assert!(queue.is_suspended());
-        assert_eq!(responses.lock().unwrap().as_slice(), &[Vec::<u8>::new()]);
-
-        // handle_request while suspended returns noop and does not pop edit_queue
-        queue.send_edits();
-        queue.handle_request_inner(test_responder(responses.clone()));
-        assert_eq!(
-            responses.lock().unwrap().as_slice(),
-            &[Vec::<u8>::new(), Vec::<u8>::new()]
-        );
-        assert_eq!(queue.inner.read().unwrap().edit_queue.len(), 1);
-
-        // Seed a parked responder while suspended, then handle_resumed with non-empty queue
-        {
-            let mut inner = queue.inner.write().unwrap();
-            inner.suspended = true;
-            inner.edit_responder = Some(test_responder(responses.clone()));
-        }
-        assert!(queue.handle_resumed());
-        assert!(!queue.is_suspended());
-        assert_eq!(responses.lock().unwrap().len(), 3);
-        assert!(responses.lock().unwrap()[2].is_empty());
-        {
-            let inner = queue.inner.read().unwrap();
-            assert!(inner.edits_in_progress);
-            assert!(inner.edits_sent_at.is_some());
-            assert_eq!(inner.edit_queue.len(), 1);
-        }
-
-        // Now handle_resumed with empty queue clears edits_in_progress
-        {
-            let mut inner = queue.inner.write().unwrap();
-            inner.edit_queue.clear();
-            inner.suspended = true;
-            inner.edit_responder = Some(test_responder(responses.clone()));
-        }
-        assert!(queue.handle_resumed());
-        assert_eq!(responses.lock().unwrap().len(), 4);
-        assert!(responses.lock().unwrap()[3].is_empty());
-        {
-            let inner = queue.inner.read().unwrap();
-            assert!(!inner.edits_in_progress);
-            assert!(inner.edits_sent_at.is_none());
-        }
-    }
-
-    #[test]
-    fn handle_resumed_does_not_clobber_fresh_inflight_edits_when_not_suspended() {
-        let queue = WryQueue::default();
-        let responses = Arc::new(Mutex::new(Vec::new()));
-
-        queue.handle_request_inner(test_responder(responses.clone()));
-        queue.send_edits();
-        assert_eq!(responses.lock().unwrap().len(), 1);
-
-        // Not suspended and sent < 2s ago -> handle_resumed returns false and leaves edits_in_progress
-        assert!(!queue.handle_resumed());
-        let inner = queue.inner.read().unwrap();
-        assert!(inner.edits_in_progress);
-        assert!(inner.edits_sent_at.is_some());
-    }
-
-    #[test]
-    fn drop_inner_releases_parked_responder_with_noop() {
-        let released = Arc::new(AtomicUsize::new(0));
-        let released_clone = released.clone();
-        let queue = WryQueue::default();
-        queue.handle_request_inner(EditResponder::Test(Box::new(move |resp| {
-            assert!(resp.into_body().is_empty());
-            released_clone.fetch_add(1, Ordering::SeqCst);
-        })));
-        drop(queue);
-        assert_eq!(released.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn poll_edits_flushed_stall_watchdog_handles_empty_and_non_empty_queues() {
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
-
-        // Case 1: empty edit_queue, backdated > 2s -> Ready { recovered_stall: true }
-        let queue = WryQueue::default();
-        queue.send_edits();
-        {
-            let mut inner = queue.inner.write().unwrap();
-            inner.edit_queue.clear();
-            inner.edits_sent_at = Some(Instant::now() - Duration::from_secs(3));
-        }
-        assert_eq!(
-            queue.poll_edits_flushed(&mut cx),
-            EditsFlushStatus::Ready {
-                recovered_stall: true
-            }
-        );
-        assert!(!queue.inner.read().unwrap().edits_in_progress);
-        assert_eq!(
-            queue.poll_edits_flushed(&mut cx),
-            EditsFlushStatus::Ready {
-                recovered_stall: false
-            }
-        );
-
-        // Case 2: non-empty edit_queue, backdated > 2s -> Pending { needs_kick: true }
-        let queue2 = WryQueue::default();
-        queue2.send_edits();
-        {
-            let mut inner = queue2.inner.write().unwrap();
-            inner.edits_sent_at = Some(Instant::now() - Duration::from_secs(3));
-        }
-        assert_eq!(
-            queue2.poll_edits_flushed(&mut cx),
-            EditsFlushStatus::Pending { needs_kick: true }
-        );
-        assert!(queue2.inner.read().unwrap().edits_in_progress);
-        // Immediately polling again sees reset timestamp -> Pending { needs_kick: false }
-        assert_eq!(
-            queue2.poll_edits_flushed(&mut cx),
-            EditsFlushStatus::Pending { needs_kick: false }
-        );
     }
 }

@@ -35,7 +35,9 @@ pub(crate) struct App {
     pub(crate) is_visible_before_start: bool,
     pub(crate) window_behavior: WindowCloseBehaviour,
     pub(crate) webviews: HashMap<WindowId, WebviewInstance>,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(crate) float_all: bool,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(crate) show_devtools: bool,
 
     /// This single blob of state is shared between all the windows so they have access to the runtime state
@@ -67,7 +69,9 @@ impl App {
             webviews: HashMap::new(),
             control_flow: ControlFlow::Wait,
             unmounted_dom: Cell::new(Some(virtual_dom)),
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             float_all: false,
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             show_devtools: false,
             cfg: Cell::new(Some(cfg)),
             shared: Rc::new(SharedContext {
@@ -284,8 +288,13 @@ impl App {
     /// The webview is finally loaded
     ///
     /// Let's rebuild it and then start polling it
-    pub fn handle_initialize_msg(&mut self, id: WindowId) {
-        let view = self.webviews.get_mut(&id).unwrap();
+    pub(crate) fn handle_initialize_msg(&mut self, id: WindowId) {
+        let Some(view) = self.webviews.get_mut(&id) else {
+            return;
+        };
+        if view.initialized {
+            return;
+        }
         view.initialized = true;
 
         view.edits
@@ -301,7 +310,7 @@ impl App {
         _ = self.shared.proxy.send_event(UserWindowEvent::Poll(id));
     }
 
-    pub fn drain_pending_ipcs(&mut self) {
+    pub(crate) fn drain_pending_ipcs(&mut self) {
         let pending: Vec<(WindowId, IpcMessage)> = {
             let mut guard = self.shared.pending_ipcs.lock().unwrap();
             guard.drain(..).collect()
@@ -413,7 +422,7 @@ impl App {
         view.poll_vdom();
     }
 
-    pub fn poll_all_vdoms(&mut self) {
+    pub(crate) fn poll_all_vdoms(&mut self) {
         let ids: Vec<WindowId> = self
             .webviews
             .iter()
@@ -425,20 +434,20 @@ impl App {
         }
     }
 
-    pub fn handle_suspended(&self) {
+    pub(crate) fn handle_suspended(&self) {
         for webview in self.webviews.values() {
             webview.handle_suspended();
         }
     }
 
-    pub fn handle_resumed(&mut self) {
+    pub(crate) fn handle_resumed(&mut self) {
         for webview in self.webviews.values() {
             webview.handle_resumed();
         }
         self.poll_all_vdoms();
     }
 
-    pub fn handle_window_focused(&mut self, id: WindowId) {
+    pub(crate) fn handle_window_focused(&mut self, id: WindowId) {
         if let Some(webview) = self.webviews.get(&id) {
             webview.handle_resumed();
             if webview.initialized && !webview.edits.wry_queue.is_suspended() {
@@ -593,6 +602,7 @@ impl App {
     /// Wire up a receiver to sigkill that lets us preserve the window state
     /// Whenever sigkill is sent, we shut down the app and save the window state
     #[cfg(debug_assertions)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn connect_preserve_window_state_handler(&self) {
         // TODO: make this work on windows
         #[cfg(unix)]

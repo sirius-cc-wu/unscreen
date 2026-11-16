@@ -33,15 +33,25 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check Formatting
-        run: cargo fmt --check
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path vendor/dioxus-desktop/Cargo.toml --check
 
       - name: Run Workspace Tests
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --test wry_queue_tests
 
       - name: Host Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --lib --test wry_queue_tests -- -D warnings
 
       - name: Android Target Clippy
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings
 
       - name: Build Desktop Binary (Release)

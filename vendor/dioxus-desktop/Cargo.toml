@@ -80,6 +80,10 @@ name = "check_rendering"
 path = "headless_tests/rendering.rs"
 harness = false
 
+[[test]]
+name = "wry_queue_tests"
+path = "tests/wry_queue_tests.rs"
+
 [dependencies.async-trait]
 version = "0.1.68"
 
