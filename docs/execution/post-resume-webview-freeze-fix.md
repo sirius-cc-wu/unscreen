@@ -25,13 +25,13 @@ status: "draft"
      [patch.crates-io]
      dioxus-desktop = { path = "vendor/dioxus-desktop" }
      ```
-3. Remove `[build-dependencies.lazy-js-bundle]` from `vendor/dioxus-desktop/Cargo.toml`, and replace `compile_ts()` in `vendor/dioxus-desktop/build.rs` with:
+3. Remove `[workspace]` and the three upstream `[[test]]` stanzas (`check_eval`, `check_events`, `check_rendering`) from `vendor/dioxus-desktop/Cargo.toml`, remove `[build-dependencies.lazy-js-bundle]`, delete `vendor/dioxus-desktop/headless_tests/`, `vendor/dioxus-desktop/src/ts/native_eval.ts`, `vendor/dioxus-desktop/tsconfig.json`, and `vendor/dioxus-desktop/.vscode/settings.json`, and simplify `vendor/dioxus-desktop/build.rs` (removing `DIOXUS_RELEASE` / `EXAMPLES_TOML`) to:
    ```rust
-   fn compile_ts() {
+   fn main() {
        println!("cargo:rerun-if-changed=src/js/native_eval.js");
    }
    ```
-   so CI never invokes `bun`.
+   so CI never invokes `bun` or creates a standalone `vendor/dioxus-desktop/Cargo.lock`.
 4. Run `cargo update -p dioxus-desktop` to switch `Cargo.lock` to the local path source.
 
 ---
@@ -83,15 +83,16 @@ In `module_loader` (`protocol.rs:179-198`), inject raw JS inside the existing `<
 - **`edits.rs`:**
   - Import `std::time::{Duration, Instant};`.
   - Define `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum EditsFlushStatus { Ready { recovered_stall: bool }, Pending { needs_kick: bool } }`.
-  - Define pure Dependency Injection trait (zero `#[cfg(test)]` in `src/`):
+  - Define pure Dependency Injection trait (zero `#[cfg(test)]` and zero test-only methods/adapters in `src/`):
     ```rust
     pub trait EditResponder: Send + 'static {
         fn respond(self, response: wry::http::Response<Vec<u8>>);
     }
     ```
-    implemented for `wry::RequestAsyncResponder` and `Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send>`.
-  - Parameterize `pub struct WryQueue<R: EditResponder = wry::RequestAsyncResponder>` (and `WryQueueInner<R: EditResponder>`) with `stall_timeout: Duration` (defaulting to `Duration::from_secs(2)` in `Default`, plus `pub fn with_stall_timeout(stall_timeout: Duration) -> Self` for pure DI testing without test backdoors).
+    implemented for `wry::RequestAsyncResponder` (test-local `TestResponder` lives in `tests/wry_queue_tests.rs`).
+  - Parameterize `pub struct WryQueue<R: EditResponder = wry::RequestAsyncResponder>` (and `WryQueueInner<R: EditResponder>`) with `stall_timeout: Duration` (defaulting to `Duration::from_secs(2)` in `WryQueue::default()`, plus `pub fn with_stall_timeout(stall_timeout: Duration) -> Self` constructing `WryQueueInner` directly without an unused `Default for WryQueueInner`).
   - Define `fn respond_noop<R: EditResponder>(responder: R)` returning `wry::http::Response::new(Vec::new())` (`200 OK`, `0` bytes) so `wry::android`'s `rx.recv().unwrap()` never panics.
+  - Recover poisoned `RwLock` / `Mutex` guards via `.unwrap_or_else(|e| e.into_inner())` at all lock sites in `edits.rs`, `webview.rs`, and `app.rs`.
   - Store `edit_responder: Option<R>`, `suspended: bool`, and `edits_sent_at: Option<Instant>` in `WryQueueInner<R>`.
   - Implement `Drop for WryQueueInner<R>` to drain `self.edit_responder.take()` via `respond_noop`.
   - Remove the unused private `fn edits_in_progress(&self) -> bool` (avoiding `dead_code` warnings under `-D warnings`).
@@ -100,12 +101,12 @@ In `module_loader` (`protocol.rs:179-198`), inject raw JS inside the existing `<
     - If `myself.suspended`: immediately call `respond_noop(responder)` and return (never pop `edit_queue` or park a responder while suspended).
     - If `myself.edit_queue.pop_back()` is `Some(bytes)`: set `myself.edits_sent_at = Some(Instant::now())` and `responder.respond(wry::http::Response::new(bytes))`.
     - Else (`edit_queue` is empty): drain and wake `myself.waiting_for_edits_flushed`, set `myself.edits_in_progress = false`, `myself.edits_sent_at = None`, and `myself.edit_responder = Some(responder)`.
-  - In `pub fn send_edits(&self)` (and `send_edits_bytes(&self, serialized_edits: Vec<u8>)` or `with_mutation_state_mut` for pure integration testing):
+  - In `pub fn send_edits(&self)`:
     - Export `serialized_edits = myself.mutation_state.export_memory()`.
     - Set `myself.edits_in_progress = true` and `myself.edits_sent_at = (!myself.suspended).then(Instant::now)`.
     - If `myself.suspended`: release any `if let Some(prev) = myself.edit_responder.take() { respond_noop(prev); }` and call `myself.edit_queue.push_front(serialized_edits)`.
     - Else (`!myself.suspended`): `if let Some(responder) = myself.edit_responder.take() { responder.respond(wry::http::Response::new(serialized_edits)); } else { myself.edit_queue.push_front(serialized_edits); }`.
-  - Add `pub fn is_suspended(&self) -> bool` returning `self.inner.read().unwrap().suspended`.
+  - Add `pub fn is_suspended(&self) -> bool` returning `self.inner.read().unwrap_or_else(|e| e.into_inner()).suspended`.
   - Add `pub fn handle_suspended(&self)`:
     - Set `myself.suspended = true`, `myself.edits_sent_at = None`, and release any `myself.edit_responder.take()` via `respond_noop` (leaving `edit_queue` intact).
   - Add `pub fn handle_resumed(&self) -> bool`:
@@ -120,9 +121,9 @@ In `module_loader` (`protocol.rs:179-198`), inject raw JS inside the existing `<
       - If `myself.edit_queue.is_empty()`: drain and wake `myself.waiting_for_edits_flushed`, set `myself.edits_in_progress = false`, `myself.edits_sent_at = None`, and return `EditsFlushStatus::Ready { recovered_stall: true }`.
       - Else (`!myself.edit_queue.is_empty()`): keep `myself.edits_in_progress = true`, reset `myself.edits_sent_at = Some(Instant::now())`, push `cx.waker().clone()` to `myself.waiting_for_edits_flushed`, and return `EditsFlushStatus::Pending { needs_kick: true }`.
     - Otherwise push `cx.waker().clone()` to `waiting_for_edits_flushed` and return `EditsFlushStatus::Pending { needs_kick: false }`.
-  - Add integration tests in `vendor/dioxus-desktop/tests/wry_queue_tests.rs` (zero `#[cfg(test)]` in `src/edits.rs`) using `WryQueue<Box<dyn FnOnce(wry::http::Response<Vec<u8>>) + Send>>::with_stall_timeout(Duration::from_millis(20))` to verify `respond_noop` release, `suspended` queue preservation, `handle_resumed` behavior, stall watchdog recovery (for empty and non-empty `edit_queue`), and `Drop`.
+  - Add integration tests in `vendor/dioxus-desktop/tests/wry_queue_tests.rs` (zero `#[cfg(test)]` in `src/edits.rs`) using a test-local `struct TestResponder(...)` + `WryQueue<TestResponder>::with_stall_timeout(Duration::from_millis(20))`, mutating `MutationState` via `with_mutation_state_mut` and flushing via `send_edits()`, and asserting `AtomicUsize` wake counts when `waiting_for_edits_flushed` drains.
 - **`ipc.rs`, `webview.rs`, `app.rs` & `launch.rs`:**
-  - In `ipc.rs:69`, fix `pub(crate) fn method(&self) -> IpcMethod<'_>` (eliminating `mismatched_lifetime_syntaxes` warning under `-D warnings`).
+  - In `ipc.rs`: fix `pub(crate) fn method(&self) -> IpcMethod<'_>` (`L69`), and change `UserWindowEvent::Ipc { id: WindowId, msg: IpcMessage }` to unit variant `UserWindowEvent::Ipc` (moving `msg` into `pending_ipcs` without `.clone()` in `webview.rs` and matching `UserWindowEvent::Ipc => app.drain_pending_ipcs()` in `launch.rs`).
   - In `webview.rs`: import `edits::{EditsFlushStatus, WryQueue}`; add `pub(crate) initialized: bool` to `WebviewInstance` (`false` in `new`, `true` in `App::handle_initialize_msg`); add private `fn kick_edit_loop(&self)` (`_ = self.desktop_context.webview.evaluate_script(...)`), `pub(crate) fn handle_suspended(&self)`, and `pub(crate) fn handle_resumed(&self)` (`let should_kick = self.edits.wry_queue.handle_resumed(); if self.initialized && should_kick { self.kick_edit_loop(); }`); guard `poll_vdom(&mut self)` entry with `if !self.initialized || self.edits.wry_queue.is_suspended() { return; }`, matching `EditsFlushStatus`.
   - In `app.rs`: gate `float_all`, `show_devtools`, and `connect_preserve_window_state_handler` with `#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]` (zero dead-code warnings on `aarch64-linux-android`).
   - In `app.rs` & `launch.rs`: add `SharedContext::pending_ipcs` + `pub(crate) fn drain_pending_ipcs(&mut self)`; in `pub(crate) fn handle_initialize_msg(&mut self, id: WindowId)`, guard with `let Some(view) = self.webviews.get_mut(&id) else { return; }; if view.initialized { return; } view.initialized = true;`; add `pub(crate) fn poll_all_vdoms(&mut self)`, `pub(crate) fn handle_suspended(&self)`, `pub(crate) fn handle_resumed(&mut self)`, and `pub(crate) fn handle_window_focused(&mut self, id: WindowId)`; wire `Event::Suspended`, `Event::Resumed`, `WindowEvent::Focused(true)`, and `#[cfg(target_os = "android")] Event::MainEventsCleared => { app.drain_pending_ipcs(); app.poll_all_vdoms(); }`.
@@ -160,8 +161,8 @@ In `module_loader` (`protocol.rs:179-198`), inject raw JS inside the existing `<
 ## Verification Plan
 1. `cargo update -p dioxus-desktop` & `cargo tree -p unscreen-app -i dioxus-desktop` (verify local `vendor/dioxus-desktop` resolution).
 2. `cargo fmt --check` and `rustfmt --edition 2021 --check vendor/dioxus-desktop/src/edits.rs vendor/dioxus-desktop/tests/wry_queue_tests.rs`
-3. `cargo test --workspace` and `cargo test --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --test wry_queue_tests && rm -f vendor/dioxus-desktop/Cargo.lock`
-4. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` and `RUSTFLAGS="-D warnings" cargo clippy --manifest-path vendor/dioxus-desktop/Cargo.toml --target-dir target --all-targets -- -D warnings && rm -f vendor/dioxus-desktop/Cargo.lock`
+3. `cargo test --workspace` and `cargo test -p dioxus-desktop --test wry_queue_tests`
+4. `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` and `RUSTFLAGS="-D warnings" cargo clippy -p dioxus-desktop --all-targets -- -D warnings`
 5. `RUSTFLAGS="-D warnings" cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings` (plus `.github/workflows/ci.yml` updated to run Clippy with `RUSTFLAGS="-D warnings"` and test `vendor/dioxus-desktop`).
 6. Build & install Android release APK:
    ```bash
