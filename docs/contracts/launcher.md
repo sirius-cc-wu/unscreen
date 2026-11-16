@@ -90,6 +90,14 @@ pub enum LaunchOutcome {
     PendingPause,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortedInstalledApps(Vec<InstalledApp>);
+
+pub trait NavCoordinatorHost {
+    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R;
+    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R;
+}
+
 // Added to CoordinatorError:
 //   BlockedDuringFocus, PauseNotElapsed, NoPendingPause, InvalidPackageName
 ```
@@ -132,7 +140,7 @@ pub enum LaunchOutcome {
 
 ---
 
-## Operation Contracts (`OC-L1`–`OC-L8`)
+## Operation Contracts (`OC-L1`–`OC-L9`)
 
 ### OC-L1: `SessionCoordinator::query_sorted_installed_apps(&self) -> Result<SortedInstalledApps, CoordinatorError>` & `apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps)`
 - `query_sorted_installed_apps(&self)` calls `self.platform.list_installed_apps()` without mutating `self`, returning `Ok(SortedInstalledApps(unscreen_core::sort_installed_apps(raw_apps)))` (or `Err(CoordinatorError::Platform(e))`, preserving previous `self.installed_apps`).

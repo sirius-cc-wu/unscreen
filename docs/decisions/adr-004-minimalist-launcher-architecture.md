@@ -40,17 +40,19 @@ Converting `unscreen` into an Android Home launcher (`CATEGORY_HOME`) introduces
 ### 2. Resident `MainActivity.kt` Home, Back & Resume Lifecycle
 - **Home Press (`onNewIntent`)**: Override `onNewIntent(intent: Intent)` in `MainActivity.kt`, call `super.onNewIntent(intent)`, `setIntent(intent)`, and invoke `nativeOnHomePressed()`.
 - **Back Press (`onBackPressed`)**: Remove `moveTaskToBack(true)` and instead invoke `nativeOnBackPressed()`. `SessionCoordinator` handles back navigation internally (popping sub-views, and treating Back on root `Home` or `ActiveSessionView` as a no-op).
-- **Foreground Edge Events (`nativeSetForeground`)**: `Java_com_unscreen_MainActivity_nativeSetForeground` swaps `IS_FOREGROUND` via `IS_FOREGROUND.swap(is_fg, Ordering::AcqRel)` and pushes `LauncherNavEvent::Resume` or `LauncherNavEvent::Pause` only when `prev != is_fg` (preventing a duplicate `PackageManager` sweep on cold start). All JNI callbacks and `poll_nav_event()` recover poisoned mutexes via `.lock().unwrap_or_else(|e| e.into_inner())` (never unwinding across `extern "system"`), cap the `VecDeque<LauncherNavEvent>` at 64 entries (dropping oldest on overflow), and wake `tokio::sync::Notify` (`android::nav_notify()`).
+- **Foreground Edge Events (`nativeSetForeground`)**: `Java_com_unscreen_MainActivity_nativeSetForeground` and `push_nav_event` synchronize `IS_FOREGROUND` and `FOREGROUND_EPOCH` with `NAV_EVENTS` under `NAV_EVENTS.lock()` (via `enqueue_nav_event_locked`), swapping `IS_FOREGROUND` and incrementing `FOREGROUND_EPOCH` / pushing `LauncherNavEvent::Resume` or `LauncherNavEvent::Pause` only when `prev != is_fg` (preventing a duplicate `PackageManager` sweep on cold start). All JNI callbacks and `poll_nav_event()` recover poisoned mutexes via `.lock().unwrap_or_else(|e| e.into_inner())` (never unwinding across `extern "system"`), cap the `VecDeque<LauncherNavEvent>` at 64 entries (dropping oldest on overflow), drop the `MutexGuard` before waking `tokio::sync::Notify` (`android::nav_notify()`), and wake `nav_notify()` **only** when `IS_FOREGROUND` is `true`.
 - **Retain `R6_RESTART` Guard**: Keep the `processCreated` guard in `onCreate()` solely as a defensive fallback if Android destroys and recreates `MainActivity` while the process is alive (protecting against Dioxus 0.6 `APP_OBJECTS.take()` panic per [ADR-002](adr-002-canonical-dioxus-mobile-architecture.md)). Normal Home presses route through `onNewIntent()`, keeping the process resident.
 
 ### 3. Unified `PlatformServices` Port & `SessionCoordinator` (`unscreen-core` & `unscreen-app`)
 Extend `PlatformServices` in `crates/unscreen-core/src/ports.rs` rather than introducing a parallel port trait:
 - Add `#[error("Launcher operation failed: {0}")] Launcher(String)` to `PlatformError`.
 - Add `LauncherNavEvent { Home, Back, Resume, Pause }` to `crates/unscreen-core/src/ports.rs`.
-- Add three synchronous methods with default implementations to `PlatformServices`:
+- Add five synchronous methods with default implementations to `PlatformServices`:
   - `fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> { Ok(Vec::new()) }`
   - `fn launch_app(&self, _package_name: &str, _activity_name: &str) -> Result<(), PlatformError> { Ok(()) }`
   - `fn poll_nav_event(&self) -> Option<LauncherNavEvent> { None }`
+  - `fn foreground_epoch(&self) -> u64 { 0 }`
+  - `fn requeue_nav_event(&self, _event: LauncherNavEvent) {}`
 - `unscreen-core` remains strictly synchronous; `crates/unscreen-app/src/platform/android.rs` exposes `pub fn nav_notify() -> &'static tokio::sync::Notify` for immediate `tokio::select!` wakeups in `unscreen-app` (with `tokio = { version = "1", features = ["time", "sync", "macros"] }` declared in `crates/unscreen-app/Cargo.toml`).
 
 **Adapter Responsibilities**:
