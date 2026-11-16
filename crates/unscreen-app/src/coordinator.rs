@@ -598,8 +598,8 @@ fn handle_nav_event<H: NavCoordinatorHost>(host: &mut H, event: LauncherNavEvent
     });
 }
 
-/// Drains queued navigation events, coalescing `Resume` refresh and breaking on backgrounding.
-fn drain_nav_events<H: NavCoordinatorHost>(host: &mut H) {
+/// Drains queued navigation events, returning whether any `Resume` event was observed, and breaking on backgrounding.
+fn drain_nav_events<H: NavCoordinatorHost>(host: &mut H) -> bool {
     let mut saw_resume = false;
     loop {
         let next = host.peek_coord(|c| c.poll_nav_event());
@@ -612,21 +612,23 @@ fn drain_nav_events<H: NavCoordinatorHost>(host: &mut H) {
             break;
         }
     }
-    if saw_resume {
-        refresh_installed_apps_if_changed(host);
-    }
+    saw_resume
 }
 
-/// Operation Contract 9: Orchestrates event drain and coalesced post-drain tick for a foreground wakeup.
+/// Operation Contract 9: Orchestrates event drain, coalesced post-drain tick, and resume app refresh for a foreground wakeup.
 pub fn reconcile_nav_wakeup<H: NavCoordinatorHost>(host: &mut H, now_secs: u64) {
     if !host.peek_coord(|c| c.is_foreground()) {
         return;
     }
-    drain_nav_events(host);
+    let saw_resume = drain_nav_events(host);
 
     if host.peek_coord(|c| c.is_foreground() && c.should_tick(now_secs)) {
         if let Err(err) = host.write_coord(|c| c.tick(now_secs)) {
             log_unexpected_coordinator_error("tick failed", &err);
         }
+    }
+
+    if saw_resume {
+        refresh_installed_apps_if_changed(host);
     }
 }

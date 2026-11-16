@@ -959,11 +959,14 @@ fn test_should_tick_edge_detection_and_foreground_guard() {
     assert!(coord.should_tick(1600));
 }
 
+type PeekCoordHook = Box<dyn Fn(usize, &SessionCoordinator)>;
+
 struct ObservableHost {
     coord: SessionCoordinator,
     write_count: usize,
     peek_count: Cell<usize>,
     on_peek: Option<Box<dyn Fn(usize)>>,
+    on_peek_coord: Option<PeekCoordHook>,
 }
 
 impl ObservableHost {
@@ -973,11 +976,17 @@ impl ObservableHost {
             write_count: 0,
             peek_count: Cell::new(0),
             on_peek: None,
+            on_peek_coord: None,
         }
     }
 
     fn with_peek_hook(mut self, hook: impl Fn(usize) + 'static) -> Self {
         self.on_peek = Some(Box::new(hook));
+        self
+    }
+
+    fn with_peek_coord_hook(mut self, hook: impl Fn(usize, &SessionCoordinator) + 'static) -> Self {
+        self.on_peek_coord = Some(Box::new(hook));
         self
     }
 }
@@ -988,6 +997,9 @@ impl NavCoordinatorHost for ObservableHost {
         self.peek_count.set(count);
         if let Some(hook) = &self.on_peek {
             hook(count);
+        }
+        if let Some(hook) = &self.on_peek_coord {
+            hook(count, &self.coord);
         }
         f(&self.coord)
     }
@@ -1067,8 +1079,8 @@ fn test_oc_l9_mid_drain_backgrounding_requeues_and_breaks_with_zero_writes() {
     // 7: handle_nav_event(Home) is_foreground -> flip to false right before check!
     // 8: handle_nav_event(Home) requeue_nav_event(Home)
     // 9: drain_nav_events loop is_foreground -> false (breaks)
-    // 10: refresh_installed_apps_if_changed entry is_foreground -> false (skips despite saw_resume)
-    // 11: reconcile_nav_wakeup post-drain is_foreground && should_tick -> false
+    // 10: reconcile_nav_wakeup post-drain is_foreground && should_tick -> false
+    // 11: refresh_installed_apps_if_changed entry is_foreground -> false (skips despite saw_resume)
     let hook_platform = platform.clone();
     let mut host = ObservableHost::new(coord).with_peek_hook(move |peek_idx| {
         if peek_idx == 7 {
@@ -1167,4 +1179,61 @@ fn test_oc_l9_resume_back_tick_coalescing_preserves_completion_view() {
         "CompletionView must be preserved"
     );
     assert_eq!(host.coord.current_route(), ViewRoute::Home);
+}
+
+#[test]
+fn test_oc_l9_reconcile_nav_wakeup_ticks_before_resume_app_refresh() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+
+    let alpha = sample_app("com.example.alpha", "Main", "alpha");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    platform.set_installed_apps(vec![alpha.clone()]);
+
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+    let sorted = coord.query_sorted_installed_apps().expect("query");
+    coord.apply_sorted_installed_apps(sorted);
+    coord
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start session"); // target_end = 1600, initial remaining = 600
+
+    assert!(coord.should_tick(1005));
+
+    // Modify installed apps so refresh_installed_apps_if_changed queries and writes
+    platform.set_installed_apps(vec![alpha, youtube]);
+    platform.push_nav_event(LauncherNavEvent::Resume);
+
+    // Peek sequence:
+    // 1: reconcile_nav_wakeup entry is_foreground -> true
+    // 2: drain_nav_events poll_nav_event -> Some(Resume)
+    // 3: handle_nav_event(Resume) should_apply_nav_event -> false
+    // 4: drain_nav_events loop is_foreground -> true
+    // 5: drain_nav_events poll_nav_event -> None
+    // 6: reconcile_nav_wakeup post-drain is_foreground && should_tick(1005) -> true (then ticks!)
+    // 7: refresh_installed_apps_if_changed entry is_foreground -> true (must see remaining == 595)
+    let remaining_at_refresh_entry = std::rc::Rc::new(Cell::new(None));
+    let remaining_clone = remaining_at_refresh_entry.clone();
+    let mut host = ObservableHost::new(coord).with_peek_coord_hook(move |peek_idx, c| {
+        if peek_idx == 7 {
+            remaining_clone.set(c.active_session().map(|s| s.last_known_remaining_secs));
+        }
+    });
+
+    unscreen_app::reconcile_nav_wakeup(&mut host, 1005);
+
+    assert_eq!(
+        remaining_at_refresh_entry.get(),
+        Some(595),
+        "tick(1005) must run before refresh_installed_apps_if_changed peeks"
+    );
+    assert_eq!(host.write_count, 2);
+    assert_eq!(host.coord.installed_apps().len(), 2);
+    assert_eq!(
+        host.coord
+            .active_session()
+            .expect("active session")
+            .last_known_remaining_secs,
+        595
+    );
 }
