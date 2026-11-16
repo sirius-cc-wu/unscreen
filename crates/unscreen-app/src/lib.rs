@@ -10,8 +10,8 @@ pub mod views;
 
 pub use components::FrictionDialog;
 pub use coordinator::{
-    CoordinatorError, LaunchOutcome, PendingDeliberatePause, SessionCoordinator,
-    SortedInstalledApps, ViewRoute,
+    reconcile_nav_wakeup, refresh_installed_apps_if_changed, CoordinatorError, LaunchOutcome,
+    NavCoordinatorHost, PendingDeliberatePause, SessionCoordinator, SortedInstalledApps, ViewRoute,
 };
 pub use platform::DesktopMockPlatform;
 pub use views::{
@@ -23,19 +23,13 @@ use dioxus::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use unscreen_core::{AppPolicy, InstalledApp, JsonStore, LauncherNavEvent};
+use unscreen_core::{AppPolicy, InstalledApp, JsonStore};
 
 fn current_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Abstraction for accessing session coordinator state in navigation lifecycle loops.
-pub trait NavCoordinatorHost {
-    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R;
-    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R;
 }
 
 impl NavCoordinatorHost for Signal<SessionCoordinator> {
@@ -48,84 +42,30 @@ impl NavCoordinatorHost for Signal<SessionCoordinator> {
     }
 }
 
-/// Queries installed apps if foregrounded and updates coordinator state only if the sorted list changed.
-pub fn refresh_installed_apps_if_changed<H: NavCoordinatorHost>(host: &mut H) {
-    if !host.peek_coord(|c| c.is_foreground()) {
-        return;
-    }
-    let query_res = host.peek_coord(|c| c.query_sorted_installed_apps());
-    let Ok(new_apps) = query_res else {
-        return;
-    };
-    let should_apply =
-        host.peek_coord(|c| c.is_foreground() && new_apps.as_slice() != c.installed_apps());
-    if should_apply {
-        host.write_coord(|c| c.apply_sorted_installed_apps(new_apps));
-    }
-}
-
-/// Dispatches an individual navigation event if pre-write predicate passes and host is foregrounded.
-pub fn handle_nav_event<H: NavCoordinatorHost>(host: &mut H, event: LauncherNavEvent) {
-    if !host.peek_coord(|c| c.should_apply_nav_event(event)) {
-        return;
-    }
-    if !host.peek_coord(|c| c.is_foreground()) {
-        host.peek_coord(|c| c.requeue_nav_event(event));
-        return;
-    }
-    host.write_coord(|c| match event {
-        LauncherNavEvent::Home => c.on_home_pressed(),
-        LauncherNavEvent::Back => c.on_back_pressed(),
-        LauncherNavEvent::Pause => c.on_pause_lifecycle(),
-        LauncherNavEvent::Resume => {}
-    });
-}
-
-/// Drains queued navigation events, coalescing `Resume` refresh and breaking on backgrounding.
-pub fn drain_nav_events<H: NavCoordinatorHost>(host: &mut H) {
-    let mut saw_resume = false;
-    loop {
-        let next = host.peek_coord(|c| c.poll_nav_event());
-        let Some(event) = next else {
-            break;
-        };
-        saw_resume |= matches!(event, LauncherNavEvent::Resume);
-        handle_nav_event(host, event);
-        if !host.peek_coord(|c| c.is_foreground()) {
-            break;
+fn handle_app_launch(
+    mut coordinator: Signal<SessionCoordinator>,
+    mut pause_tick: Signal<Option<u32>>,
+    app: InstalledApp,
+) {
+    match coordinator.write().request_app_launch(app, Instant::now()) {
+        Ok(LaunchOutcome::PendingPause) => pause_tick.set(Some(5)),
+        Ok(LaunchOutcome::Launched) => {}
+        Err(err) => {
+            coordinator::log_unexpected_coordinator_error("request_app_launch failed", &err);
         }
-    }
-    if saw_resume {
-        refresh_installed_apps_if_changed(host);
-    }
-}
-
-/// Operation Contract 9: Orchestrates event drain and coalesced post-drain tick for a foreground wakeup.
-pub fn reconcile_nav_wakeup<H: NavCoordinatorHost>(host: &mut H, now_secs: u64) {
-    if !host.peek_coord(|c| c.is_foreground()) {
-        return;
-    }
-    drain_nav_events(host);
-
-    if host.peek_coord(|c| c.is_foreground() && c.should_tick(now_secs)) {
-        let _ = host.write_coord(|c| c.tick(now_secs));
     }
 }
 
 fn render_all_apps(
     mut coordinator: Signal<SessionCoordinator>,
-    mut pause_tick: Signal<Option<u32>>,
+    pause_tick: Signal<Option<u32>>,
     apps: Vec<InstalledApp>,
 ) -> Element {
     rsx! {
         AllAppsView {
             apps: apps,
             on_launch_app: move |app| {
-                if let Ok(LaunchOutcome::PendingPause) =
-                    coordinator.write().request_app_launch(app, Instant::now())
-                {
-                    pause_tick.set(Some(5));
-                }
+                handle_app_launch(coordinator, pause_tick, app);
             },
             on_back: move |_| {
                 let _ = coordinator.write().navigate_to(ViewRoute::Home);
@@ -256,11 +196,7 @@ pub fn App() -> Element {
                                 let _ = coordinator.write().start_session(preset, now_millis);
                             },
                             on_launch_app: move |app| {
-                                if let Ok(LaunchOutcome::PendingPause) =
-                                    coordinator.write().request_app_launch(app, Instant::now())
-                                {
-                                    pause_tick.set(Some(5));
-                                }
+                                handle_app_launch(coordinator, pause_tick, app);
                             },
                             on_open_all_apps: move |_| {
                                 let _ = coordinator.write().navigate_to(ViewRoute::AllApps);
@@ -315,7 +251,14 @@ pub fn App() -> Element {
                             app: app,
                             remaining_secs: remaining_secs,
                             on_confirm: move |_| {
-                                let _ = coordinator.write().confirm_deliberate_pause(Instant::now());
+                                if let Err(err) =
+                                    coordinator.write().confirm_deliberate_pause(Instant::now())
+                                {
+                                    coordinator::log_unexpected_coordinator_error(
+                                        "confirm_deliberate_pause failed",
+                                        &err,
+                                    );
+                                }
                             },
                             on_cancel: move |_| {
                                 coordinator.write().cancel_deliberate_pause();

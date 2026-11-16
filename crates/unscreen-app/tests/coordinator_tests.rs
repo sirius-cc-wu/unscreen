@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
@@ -782,7 +783,11 @@ fn test_should_apply_nav_event_noop_and_active_transitions() {
     coord.set_friction_dialog_open(false);
 
     // Sub-route navigation: Home and Back return true; Pause and Resume return false
-    for route in [ViewRoute::AllApps, ViewRoute::ManageApps, ViewRoute::History] {
+    for route in [
+        ViewRoute::AllApps,
+        ViewRoute::ManageApps,
+        ViewRoute::History,
+    ] {
         coord.navigate_to(route).expect("nav subroute");
         assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
         assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
@@ -870,7 +875,10 @@ fn test_foreground_continuity_and_epoch_in_confirm_deliberate_pause() {
     assert!(coord.pending_pause().is_some());
 
     platform.set_foreground(false);
-    assert_eq!(coord.pause_remaining_secs(t0 + Duration::from_secs(6)), None);
+    assert_eq!(
+        coord.pause_remaining_secs(t0 + Duration::from_secs(6)),
+        None
+    );
     let bg_err = coord.confirm_deliberate_pause(t0 + Duration::from_secs(6));
     assert!(matches!(bg_err, Err(CoordinatorError::NoPendingPause)));
     assert!(coord.pending_pause().is_none());
@@ -892,7 +900,10 @@ fn test_foreground_continuity_and_epoch_in_confirm_deliberate_pause() {
     platform.set_foreground(true);
 
     // Even though now is past 5s, epoch mismatch causes pause_remaining_secs to return None
-    assert_eq!(coord.pause_remaining_secs(t1 + Duration::from_secs(6)), None);
+    assert_eq!(
+        coord.pause_remaining_secs(t1 + Duration::from_secs(6)),
+        None
+    );
 
     // confirm_deliberate_pause returns NoPendingPause and aborts the pause
     let stale_err = coord.confirm_deliberate_pause(t1 + Duration::from_secs(6));
@@ -903,9 +914,7 @@ fn test_foreground_continuity_and_epoch_in_confirm_deliberate_pause() {
     // 4. Calling set_foreground(true) when already foregrounded leaves epoch unchanged
     // and preserves active deliberate pause countdown and confirmation
     let t2 = Instant::now();
-    coord
-        .request_app_launch(youtube, t2)
-        .expect("pause 3");
+    coord.request_app_launch(youtube, t2).expect("pause 3");
     assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
     let epoch_before = platform.foreground_epoch();
     platform.set_foreground(true);
@@ -953,6 +962,8 @@ fn test_should_tick_edge_detection_and_foreground_guard() {
 struct ObservableHost {
     coord: SessionCoordinator,
     write_count: usize,
+    peek_count: Cell<usize>,
+    on_peek: Option<Box<dyn Fn(usize)>>,
 }
 
 impl ObservableHost {
@@ -960,12 +971,24 @@ impl ObservableHost {
         Self {
             coord,
             write_count: 0,
+            peek_count: Cell::new(0),
+            on_peek: None,
         }
+    }
+
+    fn with_peek_hook(mut self, hook: impl Fn(usize) + 'static) -> Self {
+        self.on_peek = Some(Box::new(hook));
+        self
     }
 }
 
 impl NavCoordinatorHost for ObservableHost {
     fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R {
+        let count = self.peek_count.get() + 1;
+        self.peek_count.set(count);
+        if let Some(hook) = &self.on_peek {
+            hook(count);
+        }
         f(&self.coord)
     }
 
@@ -1022,26 +1045,100 @@ fn test_oc_l9_mid_drain_backgrounding_requeues_and_breaks_with_zero_writes() {
     let store = JsonStore::new(tmp.path()).expect("store");
     let platform = Arc::new(DesktopMockPlatform::new());
 
-    let mut coord = SessionCoordinator::new(store, platform.clone());
-    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
-    let mut host = ObservableHost::new(coord);
+    let alpha = sample_app("com.example.alpha", "Main", "alpha");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    platform.set_installed_apps(vec![alpha.clone()]);
 
-    // When backgrounded, queuing events and running reconcile_nav_wakeup produces 0 writes
-    platform.set_foreground(false);
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+    let sorted = coord.query_sorted_installed_apps().expect("query");
+    coord.apply_sorted_installed_apps(sorted);
+    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
+
+    // Modify installed apps on mock platform so Resume would write if not guarded
+    platform.set_installed_apps(vec![alpha.clone(), youtube]);
+
+    // Queue [Resume, Home]. Peek sequence inside reconcile_nav_wakeup:
+    // 1: reconcile_nav_wakeup entry is_foreground -> true
+    // 2: drain_nav_events poll_nav_event -> Some(Resume)
+    // 3: handle_nav_event(Resume) should_apply_nav_event -> false
+    // 4: drain_nav_events loop is_foreground -> true
+    // 5: drain_nav_events poll_nav_event -> Some(Home)
+    // 6: handle_nav_event(Home) should_apply_nav_event -> true
+    // 7: handle_nav_event(Home) is_foreground -> flip to false right before check!
+    // 8: handle_nav_event(Home) requeue_nav_event(Home)
+    // 9: drain_nav_events loop is_foreground -> false (breaks)
+    // 10: refresh_installed_apps_if_changed entry is_foreground -> false (skips despite saw_resume)
+    // 11: reconcile_nav_wakeup post-drain is_foreground && should_tick -> false
+    let hook_platform = platform.clone();
+    let mut host = ObservableHost::new(coord).with_peek_hook(move |peek_idx| {
+        if peek_idx == 7 {
+            hook_platform.set_foreground(false);
+        }
+    });
+
+    platform.push_nav_event(LauncherNavEvent::Resume);
     platform.push_nav_event(LauncherNavEvent::Home);
-    platform.push_nav_event(LauncherNavEvent::Back);
 
     unscreen_app::reconcile_nav_wakeup(&mut host, 1000);
+
     assert_eq!(
         host.write_count, 0,
-        "Zero writes should occur while backgrounded"
+        "Zero writes should occur after mid-drain backgrounding"
     );
+    assert_eq!(
+        host.coord.current_route(),
+        ViewRoute::AllApps,
+        "Route must remain AllApps when Home is requeued on backgrounding"
+    );
+    assert_eq!(
+        host.coord.installed_apps(),
+        &[alpha],
+        "refresh_installed_apps_if_changed must not write despite saw_resume == true"
+    );
+    assert_eq!(host.peek_count.get(), 11);
 
-    // Once restored to foreground, events are processed
+    // Restore foreground and verify Home was requeued to the front rather than dropped
     platform.set_foreground(true);
-    unscreen_app::reconcile_nav_wakeup(&mut host, 1000);
-    assert!(host.write_count >= 1);
-    assert_eq!(host.coord.current_route(), ViewRoute::Home);
+    assert_eq!(host.coord.poll_nav_event(), Some(LauncherNavEvent::Home));
+    assert_eq!(host.coord.poll_nav_event(), None);
+}
+
+#[test]
+fn test_oc_l9_mid_refresh_backgrounding_after_query_performs_zero_writes() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+
+    let alpha = sample_app("com.example.alpha", "Main", "alpha");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    platform.set_installed_apps(vec![alpha.clone()]);
+
+    let mut coord = SessionCoordinator::new(store, platform.clone());
+    let sorted = coord.query_sorted_installed_apps().expect("query");
+    coord.apply_sorted_installed_apps(sorted);
+
+    // Update platform app list so query_sorted_installed_apps returns a changed list
+    platform.set_installed_apps(vec![alpha.clone(), youtube]);
+
+    // Peek sequence inside refresh_installed_apps_if_changed:
+    // 1: entry is_foreground -> true
+    // 2: query_sorted_installed_apps -> returns changed list
+    // 3: post-query guard (c.is_foreground() && new_apps != c.installed_apps()) -> flip to false!
+    let hook_platform = platform.clone();
+    let mut host = ObservableHost::new(coord).with_peek_hook(move |peek_idx| {
+        if peek_idx == 3 {
+            hook_platform.set_foreground(false);
+        }
+    });
+
+    unscreen_app::refresh_installed_apps_if_changed(&mut host);
+
+    assert_eq!(
+        host.write_count, 0,
+        "Zero writes should occur when backgrounded after query_sorted_installed_apps"
+    );
+    assert_eq!(host.coord.installed_apps(), &[alpha]);
+    assert_eq!(host.peek_count.get(), 3);
 }
 
 #[test]

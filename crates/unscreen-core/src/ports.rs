@@ -132,7 +132,7 @@ impl MockPlatformServices {
     }
 
     pub fn set_fail_alarm(&self, fail: bool) {
-        *self.fail_alarm.lock().unwrap() = fail;
+        *self.fail_alarm.lock().unwrap_or_else(|e| e.into_inner()) = fail;
     }
 
     pub fn set_foreground(&self, val: bool) {
@@ -147,15 +147,21 @@ impl MockPlatformServices {
     }
 
     pub fn set_installed_apps(&self, apps: Vec<InstalledApp>) {
-        *self.installed_apps.lock().unwrap() = apps;
+        *self
+            .installed_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = apps;
     }
 
     pub fn push_nav_event(&self, event: LauncherNavEvent) {
-        self.nav_events.lock().unwrap().push_back(event);
+        self.nav_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(event);
     }
 
     pub fn set_fail_launcher(&self, fail: bool) {
-        *self.fail_launcher.lock().unwrap() = fail;
+        *self.fail_launcher.lock().unwrap_or_else(|e| e.into_inner()) = fail;
     }
 }
 
@@ -165,33 +171,39 @@ impl PlatformServices for MockPlatformServices {
         session_id: SessionId,
         target_epoch_secs: u64,
     ) -> Result<(), PlatformError> {
-        if *self.fail_alarm.lock().unwrap() {
+        if *self.fail_alarm.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(PlatformError::Alarm("Mock alarm failure".into()));
         }
         self.scheduled_alarms
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push((session_id, target_epoch_secs));
         Ok(())
     }
 
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
-        *self.alarm_cancel_count.lock().unwrap() += 1;
+        *self
+            .alarm_cancel_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
     }
 
     fn trigger_haptic(&self) -> Result<(), PlatformError> {
-        *self.haptic_count.lock().unwrap() += 1;
+        *self.haptic_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
     }
 
     fn play_completion_sound(&self) -> Result<(), PlatformError> {
-        *self.sound_count.lock().unwrap() += 1;
+        *self.sound_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
     }
 
     fn cancel_notification(&self) -> Result<(), PlatformError> {
-        *self.notification_cancel_count.lock().unwrap() += 1;
+        *self
+            .notification_cancel_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
     }
 
@@ -204,7 +216,10 @@ impl PlatformServices for MockPlatformServices {
     }
 
     fn requeue_nav_event(&self, event: LauncherNavEvent) {
-        self.nav_events.lock().unwrap().push_front(event);
+        self.nav_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_front(event);
     }
 
     fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 {
@@ -212,21 +227,25 @@ impl PlatformServices for MockPlatformServices {
     }
 
     fn list_installed_apps(&self) -> Result<Vec<InstalledApp>, PlatformError> {
-        if *self.fail_launcher.lock().unwrap() {
+        if *self.fail_launcher.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(PlatformError::Launcher("Mock launcher list failure".into()));
         }
-        Ok(self.installed_apps.lock().unwrap().clone())
+        Ok(self
+            .installed_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
     }
 
     fn launch_app(&self, package_name: &str, activity_name: &str) -> Result<(), PlatformError> {
-        if *self.fail_launcher.lock().unwrap() {
+        if *self.fail_launcher.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(PlatformError::Launcher(
                 "Mock launcher launch failure".into(),
             ));
         }
         self.launched_apps
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push((package_name.to_string(), activity_name.to_string()));
         Ok(())
     }
@@ -235,6 +254,9 @@ impl PlatformServices for MockPlatformServices {
         if !self.is_foreground() {
             return None;
         }
-        self.nav_events.lock().unwrap().pop_front()
+        self.nav_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 }

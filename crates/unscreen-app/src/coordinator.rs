@@ -38,11 +38,6 @@ impl SortedInstalledApps {
     pub fn as_slice(&self) -> &[InstalledApp] {
         &self.0
     }
-
-    /// Consumes the wrapper, returning the underlying vector.
-    pub fn into_inner(self) -> Vec<InstalledApp> {
-        self.0
-    }
 }
 
 /// Result of requesting an application launch from the launcher.
@@ -549,5 +544,89 @@ impl SessionCoordinator {
     /// OC-L8: Handles activity `onPause` by aborting any in-progress deliberate pause.
     pub fn on_pause_lifecycle(&mut self) {
         self.cancel_deliberate_pause();
+    }
+}
+
+/// Abstraction for accessing session coordinator state in navigation lifecycle loops.
+pub trait NavCoordinatorHost {
+    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R;
+    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R;
+}
+
+pub(crate) fn log_unexpected_coordinator_error(context: &str, err: &CoordinatorError) {
+    if matches!(
+        err,
+        CoordinatorError::Platform(_) | CoordinatorError::Storage(_)
+    ) {
+        eprintln!("{context}: {err}");
+    }
+}
+
+/// Queries installed apps if foregrounded and updates coordinator state only if the sorted list changed.
+pub fn refresh_installed_apps_if_changed<H: NavCoordinatorHost>(host: &mut H) {
+    if !host.peek_coord(|c| c.is_foreground()) {
+        return;
+    }
+    let new_apps = match host.peek_coord(|c| c.query_sorted_installed_apps()) {
+        Ok(apps) => apps,
+        Err(err) => {
+            log_unexpected_coordinator_error("query_sorted_installed_apps failed", &err);
+            return;
+        }
+    };
+    let should_apply =
+        host.peek_coord(|c| c.is_foreground() && new_apps.as_slice() != c.installed_apps());
+    if should_apply {
+        host.write_coord(|c| c.apply_sorted_installed_apps(new_apps));
+    }
+}
+
+/// Dispatches an individual navigation event if pre-write predicate passes and host is foregrounded.
+fn handle_nav_event<H: NavCoordinatorHost>(host: &mut H, event: LauncherNavEvent) {
+    if !host.peek_coord(|c| c.should_apply_nav_event(event)) {
+        return;
+    }
+    if !host.peek_coord(|c| c.is_foreground()) {
+        host.peek_coord(|c| c.requeue_nav_event(event));
+        return;
+    }
+    host.write_coord(|c| match event {
+        LauncherNavEvent::Home => c.on_home_pressed(),
+        LauncherNavEvent::Back => c.on_back_pressed(),
+        LauncherNavEvent::Pause => c.on_pause_lifecycle(),
+        LauncherNavEvent::Resume => {}
+    });
+}
+
+/// Drains queued navigation events, coalescing `Resume` refresh and breaking on backgrounding.
+fn drain_nav_events<H: NavCoordinatorHost>(host: &mut H) {
+    let mut saw_resume = false;
+    loop {
+        let next = host.peek_coord(|c| c.poll_nav_event());
+        let Some(event) = next else {
+            break;
+        };
+        saw_resume |= matches!(event, LauncherNavEvent::Resume);
+        handle_nav_event(host, event);
+        if !host.peek_coord(|c| c.is_foreground()) {
+            break;
+        }
+    }
+    if saw_resume {
+        refresh_installed_apps_if_changed(host);
+    }
+}
+
+/// Operation Contract 9: Orchestrates event drain and coalesced post-drain tick for a foreground wakeup.
+pub fn reconcile_nav_wakeup<H: NavCoordinatorHost>(host: &mut H, now_secs: u64) {
+    if !host.peek_coord(|c| c.is_foreground()) {
+        return;
+    }
+    drain_nav_events(host);
+
+    if host.peek_coord(|c| c.is_foreground() && c.should_tick(now_secs)) {
+        if let Err(err) = host.write_coord(|c| c.tick(now_secs)) {
+            log_unexpected_coordinator_error("tick failed", &err);
+        }
     }
 }
