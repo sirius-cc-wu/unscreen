@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
-use unscreen_app::coordinator::{CoordinatorError, LaunchOutcome, SessionCoordinator, ViewRoute};
+use unscreen_app::coordinator::{
+    CoordinatorError, LaunchOutcome, SessionCoordinator, ViewRoute, VisibleApps,
+};
 use unscreen_app::platform::DesktopMockPlatform;
 use unscreen_app::NavCoordinatorHost;
 use unscreen_core::{
@@ -443,8 +445,14 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
 
     let alpha = sample_app("com.example.alpha", "Main", "alpha");
     let camera = sample_app("com.example.camera", "Main", "Camera");
+    let maps = sample_app("com.example.maps", "Main", "Maps");
     let youtube = sample_app("com.youtube", "Main", "YouTube");
-    platform.set_installed_apps(vec![youtube.clone(), camera.clone(), alpha.clone()]);
+    platform.set_installed_apps(vec![
+        youtube.clone(),
+        maps.clone(),
+        camera.clone(),
+        alpha.clone(),
+    ]);
 
     let mut coord = SessionCoordinator::new(store.clone(), platform.clone());
     let sorted = coord.query_sorted_installed_apps().expect("refresh");
@@ -452,39 +460,50 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
 
     // Empty / whitespace package names are rejected
     assert!(matches!(
-        coord.set_app_policy("   ", AppPolicy::Pinned),
+        coord.set_app_policy("   ", AppPolicy::Work),
         Err(CoordinatorError::InvalidPackageName)
     ));
 
     // Set policies and verify persistence across restart & restore_on_launch(Idle)
     coord
-        .set_app_policy("com.example.camera", AppPolicy::Pinned)
-        .expect("pin camera");
+        .set_app_policy("com.example.camera", AppPolicy::Work)
+        .expect("mark camera work");
+    coord
+        .set_app_policy("com.example.maps", AppPolicy::Occasional)
+        .expect("mark maps occasional");
     coord
         .set_app_policy("com.youtube", AppPolicy::Distracting)
         .expect("mark youtube distracting");
 
-    assert_eq!(coord.app_policy("com.example.camera"), AppPolicy::Pinned);
+    assert_eq!(coord.app_policy("com.example.camera"), AppPolicy::Work);
+    assert_eq!(coord.app_policy("com.example.maps"), AppPolicy::Occasional);
     assert_eq!(coord.app_policy("com.youtube"), AppPolicy::Distracting);
     assert_eq!(coord.app_policy("com.example.alpha"), AppPolicy::Normal);
-    assert_eq!(coord.launcher_config().policies.len(), 2);
+    assert_eq!(coord.launcher_config().policies.len(), 3);
 
-    // Idle visible_apps: pinned = [Camera], all = [alpha, Camera, YouTube]
-    let (pinned, all) = coord.visible_apps();
-    assert_eq!(pinned, vec![camera.clone()]);
-    assert_eq!(all, vec![alpha.clone(), camera.clone(), youtube.clone()]);
+    // Idle visible_apps: work = [Camera], occasional = [Maps], all = [alpha, Camera, Maps, YouTube]
+    assert_eq!(
+        coord.visible_apps(),
+        VisibleApps {
+            work_apps: vec![camera.clone()],
+            occasional_apps: vec![maps.clone()],
+            all_apps: vec![alpha.clone(), camera.clone(), maps.clone(), youtube.clone()],
+        }
+    );
 
     // Restart coordinator and verify persisted config reloads on new() and restore_on_launch()
     let mut restarted = SessionCoordinator::new(store.clone(), platform.clone());
+    assert_eq!(restarted.app_policy("com.example.camera"), AppPolicy::Work);
     assert_eq!(
-        restarted.app_policy("com.example.camera"),
-        AppPolicy::Pinned
+        restarted.app_policy("com.example.maps"),
+        AppPolicy::Occasional
     );
     assert_eq!(restarted.app_policy("com.youtube"), AppPolicy::Distracting);
 
     // Modify config on disk and verify restore_on_launch reloads even on Idle
     let mut disk_cfg = LauncherConfig::default();
-    disk_cfg.set_policy("com.example.alpha", AppPolicy::Pinned);
+    disk_cfg.set_policy("com.example.alpha", AppPolicy::Work);
+    disk_cfg.set_policy("com.example.maps", AppPolicy::Occasional);
     disk_cfg.set_policy("com.youtube", AppPolicy::Distracting);
     store
         .save_launcher_config(&disk_cfg)
@@ -493,7 +512,11 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
         restarted.restore_on_launch(1000).expect("restore idle"),
         SessionRestoreResult::Idle
     );
-    assert_eq!(restarted.app_policy("com.example.alpha"), AppPolicy::Pinned);
+    assert_eq!(restarted.app_policy("com.example.alpha"), AppPolicy::Work);
+    assert_eq!(
+        restarted.app_policy("com.example.maps"),
+        AppPolicy::Occasional
+    );
     assert_eq!(
         restarted.app_policy("com.example.camera"),
         AppPolicy::Normal
@@ -506,9 +529,14 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
         .start_session(DurationPreset::TenMinutes, 1_000_000)
         .expect("start session");
 
-    let (pinned_focus, all_focus) = restarted.visible_apps();
-    assert_eq!(pinned_focus, vec![alpha.clone()]);
-    assert_eq!(all_focus, vec![alpha, camera]);
+    assert_eq!(
+        restarted.visible_apps(),
+        VisibleApps {
+            work_apps: vec![alpha.clone()],
+            occasional_apps: vec![maps.clone()],
+            all_apps: vec![alpha, camera, maps],
+        }
+    );
 
     assert!(matches!(
         restarted.set_app_policy("com.youtube", AppPolicy::Normal),
@@ -550,28 +578,41 @@ fn test_launcher_oc_l4_l5_deliberate_pause_and_saturating_duration() {
     let platform = Arc::new(DesktopMockPlatform::new());
 
     let camera = sample_app("com.example.camera", "CameraMain", "Camera");
+    let maps = sample_app("com.example.maps", "MapsMain", "Maps");
     let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
 
     let mut coord = SessionCoordinator::new(store, platform.clone());
     coord
-        .set_app_policy("com.example.camera", AppPolicy::Pinned)
-        .expect("pin camera");
+        .set_app_policy("com.example.camera", AppPolicy::Work)
+        .expect("mark camera work");
+    coord
+        .set_app_policy("com.example.maps", AppPolicy::Occasional)
+        .expect("mark maps occasional");
     coord
         .set_app_policy("com.youtube", AppPolicy::Distracting)
         .expect("mark youtube distracting");
 
-    // 1. Pinned/Normal app launches immediately and resets route to Home
+    // 1. Work and Occasional apps launch immediately, reset route to Home, and collapse drawer
     coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
     let t0 = Instant::now();
     let outcome = coord
         .request_app_launch(camera, t0)
-        .expect("launch pinned app");
+        .expect("launch work app");
     assert_eq!(outcome, LaunchOutcome::Launched);
     assert_eq!(coord.current_route(), ViewRoute::Home);
     assert_eq!(
         *platform.launched_apps.lock().unwrap(),
         vec![("com.example.camera".into(), "CameraMain".into())]
     );
+
+    coord.set_occasional_drawer_open(true);
+    let occasional_outcome = coord
+        .request_app_launch(maps, t0)
+        .expect("launch occasional app");
+    assert_eq!(occasional_outcome, LaunchOutcome::Launched);
+    assert_eq!(coord.current_route(), ViewRoute::Home);
+    assert!(!coord.occasional_drawer_open());
+    assert_eq!(platform.launched_apps.lock().unwrap().len(), 2);
 
     // 2. Confirming with no pending pause returns NoPendingPause
     assert!(matches!(
@@ -604,7 +645,7 @@ fn test_launcher_oc_l4_l5_deliberate_pause_and_saturating_duration() {
         coord.confirm_deliberate_pause(t_4s),
         Err(CoordinatorError::PauseNotElapsed)
     ));
-    assert_eq!(platform.launched_apps.lock().unwrap().len(), 1);
+    assert_eq!(platform.launched_apps.lock().unwrap().len(), 2);
 
     // At +5s, remaining is 0 and confirm launches YouTube and resets route to Home
     let t_5s = started_at + Duration::from_secs(5);
@@ -614,9 +655,9 @@ fn test_launcher_oc_l4_l5_deliberate_pause_and_saturating_duration() {
         .expect("confirm after 5s");
     assert!(coord.pending_pause().is_none());
     assert_eq!(coord.current_route(), ViewRoute::Home);
-    assert_eq!(platform.launched_apps.lock().unwrap().len(), 2);
+    assert_eq!(platform.launched_apps.lock().unwrap().len(), 3);
     assert_eq!(
-        platform.launched_apps.lock().unwrap()[1],
+        platform.launched_apps.lock().unwrap()[2],
         ("com.youtube".into(), "YouTubeMain".into())
     );
 
@@ -1236,4 +1277,44 @@ fn test_oc_l9_reconcile_nav_wakeup_ticks_before_resume_app_refresh() {
             .last_known_remaining_secs,
         595
     );
+}
+
+#[test]
+fn test_occasional_drawer_auto_collapse_and_nav_events() {
+    let tmp = tempdir().expect("tempdir");
+    let store = JsonStore::new(tmp.path()).expect("store");
+    let platform = Arc::new(DesktopMockPlatform::new());
+    let mut coord = SessionCoordinator::new(store, platform);
+
+    assert!(!coord.occasional_drawer_open());
+
+    // Expanding drawer activates Home/Back/Pause nav predicates and collapses on Back
+    coord.set_occasional_drawer_open(true);
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
+    assert!(coord.should_apply_nav_event(LauncherNavEvent::Pause));
+    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+
+    coord.on_back_pressed();
+    assert!(!coord.occasional_drawer_open());
+
+    // Collapses on Home press
+    coord.set_occasional_drawer_open(true);
+    coord.on_home_pressed();
+    assert!(!coord.occasional_drawer_open());
+
+    // Collapses on activity pause lifecycle
+    coord.set_occasional_drawer_open(true);
+    coord.on_pause_lifecycle();
+    assert!(!coord.occasional_drawer_open());
+
+    // Collapses when navigating away from Home (e.g. AllApps)
+    coord
+        .start_session(DurationPreset::TenMinutes, 1_000_000)
+        .expect("start session");
+    coord.set_occasional_drawer_open(true);
+    coord
+        .navigate_to(ViewRoute::AllApps)
+        .expect("navigate to AllApps");
+    assert!(!coord.occasional_drawer_open());
 }

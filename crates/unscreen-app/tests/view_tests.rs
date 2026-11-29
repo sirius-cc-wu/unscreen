@@ -2,8 +2,9 @@ use dioxus::dioxus_core::{
     AttributeValue, ElementId, Template, TemplateNode, VirtualDom, WriteMutations,
 };
 use dioxus::prelude::*;
+use unscreen_app::views::manage_apps_view::next_app_policy;
 use unscreen_app::{ActiveSessionView, PresetPickerView};
-use unscreen_core::{DurationPreset, InstalledApp};
+use unscreen_core::{AppPolicy, DurationPreset, InstalledApp};
 
 #[derive(Default)]
 struct TextCollector {
@@ -97,7 +98,7 @@ fn sample_app(package_name: &str, activity_name: &str, label: &str) -> Installed
 }
 
 #[test]
-fn test_preset_picker_view_excludes_pinned_and_all_apps() {
+fn test_preset_picker_view_excludes_apps_and_all_apps() {
     fn preset_view() -> Element {
         rsx! {
             PresetPickerView {
@@ -119,24 +120,33 @@ fn test_preset_picker_view_excludes_pinned_and_all_apps() {
     }
     assert!(rendered.contains_exact("Manage Apps"));
     assert!(rendered.contains_exact("View History"));
+    assert!(!rendered.contains_substring("Work"));
+    assert!(!rendered.contains_substring("Occasional"));
     assert!(!rendered.contains_substring("Pinned"));
     assert!(!rendered.contains_substring("All Apps"));
 }
 
 #[test]
-fn test_active_session_view_renders_pinned_apps_and_all_apps() {
-    fn active_view_with_pinned() -> Element {
-        let pinned_apps = vec![
+fn test_active_session_view_work_expanded_occasional_collapsed_by_default() {
+    fn active_view_collapsed() -> Element {
+        let work_apps = vec![
+            sample_app("com.example.mail", "MailActivity", "Mail"),
+            sample_app("com.example.notes", "NotesActivity", "Notes"),
+        ];
+        let occasional_apps = vec![
             sample_app("com.example.camera", "CameraActivity", "Camera"),
-            sample_app("com.example.messages", "MessagesActivity", "Messages"),
+            sample_app("com.example.maps", "MapsActivity", "Maps"),
         ];
         rsx! {
             ActiveSessionView {
                 remaining_secs: 600,
                 preset: DurationPreset::TenMinutes,
-                pinned_apps: pinned_apps,
+                work_apps: work_apps,
+                occasional_apps: occasional_apps,
+                show_occasional: false,
                 show_friction_dialog: false,
                 on_launch_app: move |_| {},
+                on_toggle_occasional: move |_| {},
                 on_toggle_friction: move |_| {},
                 on_open_all_apps: move |_| {},
                 on_abandon: move |_| {},
@@ -144,26 +154,38 @@ fn test_active_session_view_renders_pinned_apps_and_all_apps() {
         }
     }
 
-    let rendered = collect_rendered_text(active_view_with_pinned);
+    let rendered = collect_rendered_text(active_view_collapsed);
     assert!(rendered.contains_exact("Target: 10m"));
     assert!(rendered.contains_exact("10:00"));
-    assert!(rendered.contains_exact("Pinned"));
-    assert!(rendered.contains_exact("Camera"));
-    assert!(rendered.contains_exact("Messages"));
+    assert!(rendered.contains_exact("Work"));
+    assert!(rendered.contains_exact("Mail"));
+    assert!(rendered.contains_exact("Notes"));
+    assert!(rendered.contains_exact("Occasional (2)"));
+    assert!(rendered.contains_exact("▸"));
+    assert!(!rendered.contains_exact("Camera"));
+    assert!(!rendered.contains_exact("Maps"));
     assert!(rendered.contains_exact("All Apps"));
     assert!(rendered.contains_exact("Quit"));
 }
 
 #[test]
-fn test_active_session_view_omits_pinned_heading_when_empty() {
-    fn active_view_without_pinned() -> Element {
+fn test_active_session_view_renders_occasional_apps_when_expanded() {
+    fn active_view_expanded() -> Element {
+        let work_apps = vec![sample_app("com.example.mail", "MailActivity", "Mail")];
+        let occasional_apps = vec![
+            sample_app("com.example.camera", "CameraActivity", "Camera"),
+            sample_app("com.example.maps", "MapsActivity", "Maps"),
+        ];
         rsx! {
             ActiveSessionView {
                 remaining_secs: 600,
                 preset: DurationPreset::TenMinutes,
-                pinned_apps: Vec::new(),
+                work_apps: work_apps,
+                occasional_apps: occasional_apps,
+                show_occasional: true,
                 show_friction_dialog: false,
                 on_launch_app: move |_| {},
+                on_toggle_occasional: move |_| {},
                 on_toggle_friction: move |_| {},
                 on_open_all_apps: move |_| {},
                 on_abandon: move |_| {},
@@ -171,9 +193,50 @@ fn test_active_session_view_omits_pinned_heading_when_empty() {
         }
     }
 
-    let rendered = collect_rendered_text(active_view_without_pinned);
+    let rendered = collect_rendered_text(active_view_expanded);
+    assert!(rendered.contains_exact("Work"));
+    assert!(rendered.contains_exact("Mail"));
+    assert!(rendered.contains_exact("Occasional (2)"));
+    assert!(rendered.contains_exact("▾"));
+    assert!(rendered.contains_exact("Camera"));
+    assert!(rendered.contains_exact("Maps"));
+}
+
+#[test]
+fn test_active_session_view_omits_empty_work_and_occasional_sections() {
+    fn active_view_empty() -> Element {
+        rsx! {
+            ActiveSessionView {
+                remaining_secs: 600,
+                preset: DurationPreset::TenMinutes,
+                work_apps: Vec::new(),
+                occasional_apps: Vec::new(),
+                show_occasional: false,
+                show_friction_dialog: false,
+                on_launch_app: move |_| {},
+                on_toggle_occasional: move |_| {},
+                on_toggle_friction: move |_| {},
+                on_open_all_apps: move |_| {},
+                on_abandon: move |_| {},
+            }
+        }
+    }
+
+    let rendered = collect_rendered_text(active_view_empty);
     assert!(rendered.contains_exact("10:00"));
-    assert!(!rendered.contains_substring("Pinned"));
+    assert!(!rendered.contains_substring("Work"));
+    assert!(!rendered.contains_substring("Occasional"));
     assert!(rendered.contains_exact("All Apps"));
     assert!(rendered.contains_exact("Quit"));
+}
+
+#[test]
+fn test_manage_apps_policy_cycle_order() {
+    assert_eq!(next_app_policy(AppPolicy::Normal), AppPolicy::Work);
+    assert_eq!(next_app_policy(AppPolicy::Work), AppPolicy::Occasional);
+    assert_eq!(
+        next_app_policy(AppPolicy::Occasional),
+        AppPolicy::Distracting
+    );
+    assert_eq!(next_app_policy(AppPolicy::Distracting), AppPolicy::Normal);
 }

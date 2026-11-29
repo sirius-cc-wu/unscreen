@@ -290,20 +290,31 @@ fn test_launcher_config_policies() {
     let mut config = LauncherConfig::default();
     assert_eq!(config.policy_for("com.example.camera"), AppPolicy::Normal);
 
-    config.set_policy("com.example.camera", AppPolicy::Pinned);
+    config.set_policy("com.example.camera", AppPolicy::Work);
+    config.set_policy("com.example.maps", AppPolicy::Occasional);
     config.set_policy("com.example.youtube", AppPolicy::Distracting);
-    assert_eq!(config.policy_for("com.example.camera"), AppPolicy::Pinned);
+    assert_eq!(config.policy_for("com.example.camera"), AppPolicy::Work);
+    assert_eq!(config.policy_for("com.example.maps"), AppPolicy::Occasional);
     assert_eq!(
         config.policy_for("com.example.youtube"),
         AppPolicy::Distracting
     );
-    assert_eq!(config.policies.len(), 2);
+    assert_eq!(config.policies.len(), 3);
 
     // Setting back to Normal removes the map entry
     config.set_policy("com.example.youtube", AppPolicy::Normal);
     assert_eq!(config.policy_for("com.example.youtube"), AppPolicy::Normal);
-    assert_eq!(config.policies.len(), 1);
+    assert_eq!(config.policies.len(), 2);
     assert!(!config.policies.contains_key("com.example.youtube"));
+}
+
+#[test]
+fn test_launcher_config_migrates_legacy_pinned_alias() {
+    let legacy_json = r#"{"policies":{"com.example.camera":"Pinned","com.youtube":"Distracting"}}"#;
+    let config: LauncherConfig =
+        serde_json::from_str(legacy_json).expect("legacy Pinned policy must deserialize");
+    assert_eq!(config.policy_for("com.example.camera"), AppPolicy::Work);
+    assert_eq!(config.policy_for("com.youtube"), AppPolicy::Distracting);
 }
 
 #[test]

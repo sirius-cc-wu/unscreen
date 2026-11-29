@@ -4,13 +4,43 @@ use crate::components::FrictionDialog;
 use dioxus::prelude::*;
 use unscreen_core::{DurationPreset, InstalledApp};
 
+fn render_app_launch_buttons(
+    apps: Vec<InstalledApp>,
+    color: &'static str,
+    font_size: &'static str,
+    on_launch_app: EventHandler<InstalledApp>,
+) -> Element {
+    let style = format!(
+        "background-color: transparent; color: {color}; border: none; border-bottom: 1px solid #111111; text-align: left; padding: 10px 2px; font-size: {font_size}; font-weight: 400; cursor: pointer; width: 100%;"
+    );
+    rsx! {
+        for app in apps.into_iter() {
+            {
+                let key_str = format!("{}/{}", app.package_name, app.activity_name);
+                let label = app.label.clone();
+                rsx! {
+                    button {
+                        key: "{key_str}",
+                        style: "{style}",
+                        onclick: move |_| on_launch_app.call(app.clone()),
+                        "{label}"
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn ActiveSessionView(
     remaining_secs: u32,
     preset: DurationPreset,
-    pinned_apps: Vec<InstalledApp>,
+    work_apps: Vec<InstalledApp>,
+    occasional_apps: Vec<InstalledApp>,
+    show_occasional: bool,
     show_friction_dialog: bool,
     on_launch_app: EventHandler<InstalledApp>,
+    on_toggle_occasional: EventHandler<bool>,
     on_toggle_friction: EventHandler<bool>,
     on_open_all_apps: EventHandler<()>,
     on_abandon: EventHandler<()>,
@@ -18,6 +48,8 @@ pub fn ActiveSessionView(
     let minutes = remaining_secs / 60;
     let seconds = remaining_secs % 60;
     let formatted_time = format!("{:02}:{:02}", minutes, seconds);
+    let occasional_count = occasional_apps.len();
+    let occasional_arrow = if show_occasional { "▾" } else { "▸" };
 
     rsx! {
         div {
@@ -32,7 +64,7 @@ pub fn ActiveSessionView(
                 }
             }
 
-            // Massive OLED Black Countdown + Pinned Utility Apps
+            // Massive OLED Black Countdown + Work / Occasional Utility Apps
             div {
                 style: "width: 100%; max-width: 320px; margin: 24px auto; display: flex; flex-direction: column; gap: 24px; align-items: center;",
 
@@ -48,26 +80,34 @@ pub fn ActiveSessionView(
                     }
                 }
 
-                if !pinned_apps.is_empty() {
+                if !work_apps.is_empty() {
                     div {
                         style: "width: 100%; border-top: 1px solid #1a1a1a; padding-top: 16px; display: flex; flex-direction: column; gap: 4px;",
                         span {
                             style: "font-size: 0.75rem; color: #555555; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 6px;",
-                            "Pinned"
+                            "Work"
                         }
-                        for app in pinned_apps.into_iter() {
-                            {
-                                let key_str = format!("{}/{}", app.package_name, app.activity_name);
-                                let label = app.label.clone();
-                                rsx! {
-                                    button {
-                                        key: "{key_str}",
-                                        style: "background-color: transparent; color: #ffffff; border: none; border-bottom: 1px solid #111111; text-align: left; padding: 10px 2px; font-size: 1.05rem; font-weight: 400; cursor: pointer; width: 100%;",
-                                        onclick: move |_| on_launch_app.call(app.clone()),
-                                        "{label}"
-                                    }
-                                }
+                        {render_app_launch_buttons(work_apps, "#ffffff", "1.05rem", on_launch_app)}
+                    }
+                }
+
+                if !occasional_apps.is_empty() {
+                    div {
+                        style: "width: 100%; border-top: 1px solid #1a1a1a; padding-top: 16px; display: flex; flex-direction: column; gap: 4px;",
+                        button {
+                            style: "background-color: transparent; border: none; padding: 4px 2px 6px 2px; display: flex; justify-content: space-between; align-items: center; width: 100%; cursor: pointer;",
+                            onclick: move |_| on_toggle_occasional.call(!show_occasional),
+                            span {
+                                style: "font-size: 0.75rem; color: #777777; letter-spacing: 0.08em; text-transform: uppercase;",
+                                "Occasional ({occasional_count})"
                             }
+                            span {
+                                style: "font-size: 0.8rem; color: #555555;",
+                                "{occasional_arrow}"
+                            }
+                        }
+                        if show_occasional {
+                            {render_app_launch_buttons(occasional_apps, "#cccccc", "1.0rem", on_launch_app)}
                         }
                     }
                 }
