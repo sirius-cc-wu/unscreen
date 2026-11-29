@@ -40,6 +40,14 @@ impl SortedInstalledApps {
     }
 }
 
+/// Partitioned installed apps visible to the launcher UI, preserving alphabetical order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VisibleApps {
+    pub work_apps: Vec<InstalledApp>,
+    pub occasional_apps: Vec<InstalledApp>,
+    pub all_apps: Vec<InstalledApp>,
+}
+
 /// Result of requesting an application launch from the launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchOutcome {
@@ -78,6 +86,7 @@ pub struct SessionCoordinator {
     current_route: ViewRoute,
     pending_pause: Option<PendingDeliberatePause>,
     friction_dialog_open: bool,
+    occasional_drawer_open: bool,
 }
 
 impl SessionCoordinator {
@@ -94,6 +103,7 @@ impl SessionCoordinator {
             current_route: ViewRoute::Home,
             pending_pause: None,
             friction_dialog_open: false,
+            occasional_drawer_open: false,
         }
     }
 
@@ -101,6 +111,7 @@ impl SessionCoordinator {
         self.current_route = ViewRoute::Home;
         self.pending_pause = None;
         self.friction_dialog_open = false;
+        self.occasional_drawer_open = false;
     }
 
     /// Operation Contract 7: Starts a new focus session.
@@ -336,6 +347,16 @@ impl SessionCoordinator {
         self.friction_dialog_open = open;
     }
 
+    /// Returns whether the collapsible Occasional apps drawer is currently expanded.
+    pub fn occasional_drawer_open(&self) -> bool {
+        self.occasional_drawer_open
+    }
+
+    /// Updates whether the collapsible Occasional apps drawer is expanded.
+    pub fn set_occasional_drawer_open(&mut self, open: bool) {
+        self.occasional_drawer_open = open;
+    }
+
     /// Polls the next queued launcher navigation or lifecycle event from the platform.
     pub fn poll_nav_event(&self) -> Option<LauncherNavEvent> {
         self.platform.poll_nav_event()
@@ -353,14 +374,18 @@ impl SessionCoordinator {
                 self.current_route != ViewRoute::Home
                     || self.pending_pause.is_some()
                     || self.friction_dialog_open
+                    || self.occasional_drawer_open
             }
             LauncherNavEvent::Back => {
                 self.friction_dialog_open
                     || self.completed_session.is_some()
                     || self.current_route != ViewRoute::Home
+                    || self.occasional_drawer_open
             }
             LauncherNavEvent::Pause => {
-                self.pending_pause.is_some() || self.current_route == ViewRoute::DeliberatePause
+                self.pending_pause.is_some()
+                    || self.current_route == ViewRoute::DeliberatePause
+                    || self.occasional_drawer_open
             }
             LauncherNavEvent::Resume => false,
         }
@@ -391,6 +416,9 @@ impl SessionCoordinator {
         if route != ViewRoute::DeliberatePause {
             self.pending_pause = None;
         }
+        if route != ViewRoute::Home {
+            self.occasional_drawer_open = false;
+        }
         self.current_route = route;
         Ok(())
     }
@@ -406,24 +434,26 @@ impl SessionCoordinator {
         self.installed_apps = sorted_apps.0;
     }
 
-    /// OC-L2: Returns `(pinned_apps, all_apps)` filtered by active-session distraction rules.
-    pub fn visible_apps(&self) -> (Vec<InstalledApp>, Vec<InstalledApp>) {
+    /// OC-L2: Returns installed apps partitioned into `work_apps`, `occasional_apps`, and `all_apps`,
+    /// filtered by active-session distraction rules.
+    pub fn visible_apps(&self) -> VisibleApps {
         let focusing = self.active_session.is_some();
-        let mut pinned_apps = Vec::new();
-        let mut all_apps = Vec::new();
+        let mut visible = VisibleApps::default();
 
         for app in &self.installed_apps {
             let policy = self.launcher_config.policy_for(&app.package_name);
             if focusing && policy == AppPolicy::Distracting {
                 continue;
             }
-            if policy == AppPolicy::Pinned {
-                pinned_apps.push(app.clone());
+            match policy {
+                AppPolicy::Work => visible.work_apps.push(app.clone()),
+                AppPolicy::Occasional => visible.occasional_apps.push(app.clone()),
+                AppPolicy::Normal | AppPolicy::Distracting => {}
             }
-            all_apps.push(app.clone());
+            visible.all_apps.push(app.clone());
         }
 
-        (pinned_apps, all_apps)
+        visible
     }
 
     /// OC-L3: Updates and atomically persists the policy for `package_name`.
@@ -466,10 +496,11 @@ impl SessionCoordinator {
                 self.current_route = ViewRoute::DeliberatePause;
                 Ok(LaunchOutcome::PendingPause)
             }
-            AppPolicy::Pinned | AppPolicy::Normal => {
+            AppPolicy::Work | AppPolicy::Occasional | AppPolicy::Normal => {
                 self.platform
                     .launch_app(&app.package_name, &app.activity_name)?;
                 self.current_route = ViewRoute::Home;
+                self.occasional_drawer_open = false;
                 Ok(LaunchOutcome::Launched)
             }
         }
@@ -537,12 +568,16 @@ impl SessionCoordinator {
             ViewRoute::AllApps | ViewRoute::ManageApps | ViewRoute::History => {
                 self.current_route = ViewRoute::Home;
             }
-            ViewRoute::Home => {}
+            ViewRoute::Home => {
+                self.occasional_drawer_open = false;
+            }
         }
     }
 
-    /// OC-L8: Handles activity `onPause` by aborting any in-progress deliberate pause.
+    /// OC-L8: Handles activity `onPause` by aborting any in-progress deliberate pause
+    /// and collapsing the Occasional apps drawer.
     pub fn on_pause_lifecycle(&mut self) {
+        self.occasional_drawer_open = false;
         self.cancel_deliberate_pause();
     }
 }

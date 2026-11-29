@@ -1,21 +1,23 @@
-//! Text-only policy management view for classifying apps as Normal, Pinned, or Distracting.
+//! Text-only policy management view for classifying apps as Normal, Work, Occasional, or Distracting.
 
 use dioxus::prelude::*;
 use unscreen_core::{AppPolicy, InstalledApp};
 
-/// Cycles app policy deterministically: `Normal -> Pinned -> Distracting -> Normal`.
+/// Cycles app policy deterministically: `Normal -> Work -> Occasional -> Distracting -> Normal`.
 pub fn next_app_policy(policy: AppPolicy) -> AppPolicy {
     match policy {
-        AppPolicy::Normal => AppPolicy::Pinned,
-        AppPolicy::Pinned => AppPolicy::Distracting,
+        AppPolicy::Normal => AppPolicy::Work,
+        AppPolicy::Work => AppPolicy::Occasional,
+        AppPolicy::Occasional => AppPolicy::Distracting,
         AppPolicy::Distracting => AppPolicy::Normal,
     }
 }
 
 fn policy_label(policy: AppPolicy) -> (&'static str, &'static str) {
     match policy {
-        AppPolicy::Pinned => ("Pinned", "#ffffff"),
-        AppPolicy::Normal => ("Normal", "#777777"),
+        AppPolicy::Work => ("Work", "#ffffff"),
+        AppPolicy::Occasional => ("Occasional", "#aaaaaa"),
+        AppPolicy::Normal => ("Normal", "#666666"),
         AppPolicy::Distracting => ("Distracting", "#e57373"),
     }
 }
@@ -46,7 +48,7 @@ pub fn ManageAppsView(
 
             p {
                 style: "font-size: 0.8rem; color: #666666; margin: 0 0 16px 0;",
-                "Tap an app to cycle: Normal -> Pinned -> Distracting"
+                "Tap an app to cycle: Normal -> Work -> Occasional -> Distracting"
             }
 
             div {

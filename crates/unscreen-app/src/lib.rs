@@ -12,6 +12,7 @@ pub use components::FrictionDialog;
 pub use coordinator::{
     reconcile_nav_wakeup, refresh_installed_apps_if_changed, CoordinatorError, LaunchOutcome,
     NavCoordinatorHost, PendingDeliberatePause, SessionCoordinator, SortedInstalledApps, ViewRoute,
+    VisibleApps,
 };
 pub use platform::DesktopMockPlatform;
 pub use views::{
@@ -84,7 +85,7 @@ fn render_all_apps_if_active(
         let coord_read = coordinator.read();
         coord_read
             .active_session()
-            .map(|_| coord_read.visible_apps().1)
+            .map(|_| coord_read.visible_apps().all_apps)
     };
     let Some(apps) = all_apps else {
         return render_preset_picker(coordinator);
@@ -192,17 +193,23 @@ pub fn App() -> Element {
                     let remaining_secs = active.last_known_remaining_secs;
                     let preset = active.preset;
                     let show_friction_dialog = coord_read.friction_dialog_open();
-                    let (pinned_apps, _) = coord_read.visible_apps();
+                    let show_occasional = coord_read.occasional_drawer_open();
+                    let visible = coord_read.visible_apps();
                     drop(coord_read);
 
                     rsx! {
                         ActiveSessionView {
                             remaining_secs: remaining_secs,
                             preset: preset,
-                            pinned_apps: pinned_apps,
+                            work_apps: visible.work_apps,
+                            occasional_apps: visible.occasional_apps,
+                            show_occasional: show_occasional,
                             show_friction_dialog: show_friction_dialog,
                             on_launch_app: move |app| {
                                 handle_app_launch(coordinator, pause_tick, app);
+                            },
+                            on_toggle_occasional: move |open| {
+                                coordinator.write().set_occasional_drawer_open(open);
                             },
                             on_toggle_friction: move |open| {
                                 coordinator.write().set_friction_dialog_open(open);

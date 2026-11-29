@@ -15,5 +15,5 @@ scripts/verify-device.sh prove-lifecycle
 | Surface ID | File | Scope |
 | :--- | :--- | :--- |
 | `home-preset-picker` | [home-preset-picker.md](home-preset-picker.md) | `PresetPickerView` presets, footer navigation (`Manage Apps`, `View History`) |
-| `active-focus-session` | [active-focus-session.md](active-focus-session.md) | `ActiveSessionView` 1Hz countdown, pinned apps, `All Apps`, `Quit` + `FrictionDialog` |
+| `active-focus-session` | [active-focus-session.md](active-focus-session.md) | `ActiveSessionView` 1Hz countdown, `Work` + collapsible `Occasional` apps, `All Apps`, `Quit` + `FrictionDialog` |
 | `android-lifecycle-resume` | [android-lifecycle-resume.md](android-lifecycle-resume.md) | `onPause` → `onResume` survival for timer ticks & WebView `onclick` |

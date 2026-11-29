@@ -208,7 +208,9 @@ pub struct InstalledApp {
 /// Classification policy controlling how an installed app is presented and launched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AppPolicy {
-    Pinned,
+    #[serde(alias = "Pinned")]
+    Work,
+    Occasional,
     #[default]
     Normal,
     Distracting,

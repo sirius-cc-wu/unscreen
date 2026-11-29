@@ -165,7 +165,8 @@ fn test_launcher_config_persistence_lifecycle() {
 
     // 3. Save and reload policies atomically
     let mut config = LauncherConfig::default();
-    config.set_policy("com.example.camera", AppPolicy::Pinned);
+    config.set_policy("com.example.camera", AppPolicy::Work);
+    config.set_policy("com.example.maps", AppPolicy::Occasional);
     config.set_policy("com.youtube", AppPolicy::Distracting);
     store
         .save_launcher_config(&config)
@@ -176,6 +177,17 @@ fn test_launcher_config_persistence_lifecycle() {
         .load_launcher_config()
         .expect("Failed to reload launcher config");
     assert_eq!(reloaded, config);
+
+    // 3b. Legacy "Pinned" entry on disk migrates seamlessly to AppPolicy::Work
+    std::fs::write(
+        &config_path,
+        br#"{"policies":{"com.example.camera":"Pinned"}}"#,
+    )
+    .expect("Failed to write legacy config");
+    let migrated = store
+        .load_launcher_config()
+        .expect("Failed to load legacy config");
+    assert_eq!(migrated.policy_for("com.example.camera"), AppPolicy::Work);
 
     // Verify no temporary .tmp files remain
     for entry in std::fs::read_dir(tmp.path()).expect("read_dir failed") {
