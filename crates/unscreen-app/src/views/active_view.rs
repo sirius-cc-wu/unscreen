@@ -2,13 +2,15 @@
 
 use crate::components::FrictionDialog;
 use dioxus::prelude::*;
-use unscreen_core::DurationPreset;
+use unscreen_core::{DurationPreset, InstalledApp};
 
 #[component]
 pub fn ActiveSessionView(
     remaining_secs: u32,
     preset: DurationPreset,
+    pinned_apps: Vec<InstalledApp>,
     show_friction_dialog: bool,
+    on_launch_app: EventHandler<InstalledApp>,
     on_toggle_friction: EventHandler<bool>,
     on_open_all_apps: EventHandler<()>,
     on_abandon: EventHandler<()>,
@@ -19,7 +21,7 @@ pub fn ActiveSessionView(
 
     rsx! {
         div {
-            style: "min-height: 100vh; background-color: #000000; color: #ffffff; display: flex; flex-direction: column; justify-content: space-between; align-items: center; padding: 48px 24px; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; position: relative;",
+            style: "min-height: 100vh; background-color: #000000; color: #ffffff; display: flex; flex-direction: column; justify-content: space-between; align-items: center; padding: 40px 24px; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; position: relative;",
 
             // Header Indicator
             header {
@@ -30,16 +32,44 @@ pub fn ActiveSessionView(
                 }
             }
 
-            // Massive OLED Black Countdown
+            // Massive OLED Black Countdown + Pinned Utility Apps
             div {
-                style: "text-align: center;",
+                style: "width: 100%; max-width: 320px; margin: 24px auto; display: flex; flex-direction: column; gap: 24px; align-items: center;",
+
                 div {
-                    style: "font-size: 4rem; font-weight: 200; font-variant-numeric: tabular-nums; letter-spacing: -0.02em;",
-                    "{formatted_time}"
+                    style: "text-align: center;",
+                    div {
+                        style: "font-size: 4rem; font-weight: 200; font-variant-numeric: tabular-nums; letter-spacing: -0.02em;",
+                        "{formatted_time}"
+                    }
+                    p {
+                        style: "font-size: 0.85rem; color: #444444; margin-top: 12px;",
+                        "Turn screen off to focus"
+                    }
                 }
-                p {
-                    style: "font-size: 0.85rem; color: #444444; margin-top: 12px;",
-                    "Turn screen off to focus"
+
+                if !pinned_apps.is_empty() {
+                    div {
+                        style: "width: 100%; border-top: 1px solid #1a1a1a; padding-top: 16px; display: flex; flex-direction: column; gap: 4px;",
+                        span {
+                            style: "font-size: 0.75rem; color: #555555; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 6px;",
+                            "Pinned"
+                        }
+                        for app in pinned_apps.into_iter() {
+                            {
+                                let key_str = format!("{}/{}", app.package_name, app.activity_name);
+                                let label = app.label.clone();
+                                rsx! {
+                                    button {
+                                        key: "{key_str}",
+                                        style: "background-color: transparent; color: #ffffff; border: none; border-bottom: 1px solid #111111; text-align: left; padding: 10px 2px; font-size: 1.05rem; font-weight: 400; cursor: pointer; width: 100%;",
+                                        onclick: move |_| on_launch_app.call(app.clone()),
+                                        "{label}"
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

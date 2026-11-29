@@ -2,8 +2,9 @@
 
 ## Sub-features
 - `AFS-1`: Live `MM:SS` countdown ticks at 1Hz while foregrounded.
-- `AFS-2`: `All Apps` navigates to `AllAppsView` during an active session.
-- `AFS-3`: `Quit` opens `FrictionDialog` (`Confirm Quit` / `Cancel`) to abandon or continue focus.
+- `AFS-2`: Pinned app list (`PINNED`) launches essential pinned apps with 1 tap during focus.
+- `AFS-3`: `All Apps` navigates to `AllAppsView` during an active session.
+- `AFS-4`: `Quit` opens `FrictionDialog` (`Confirm Quit` / `Cancel`) to abandon or continue focus.
 
 ## How to get to it (user POV)
 Tap any focus preset (`10m`–`120m`) on `PresetPickerView`.
@@ -17,3 +18,4 @@ Tap any focus preset (`10m`–`120m`) on `PresetPickerView`.
 
 ## Gotchas
 - `restore_on_launch` persists active sessions across `am force-stop`; if a prior session is still active, `launch` opens directly on `ActiveSessionView` instead of `PresetPickerView`.
+- Footer buttons (`All Apps`, `Quit`) may sit below the fold when many `PINNED` apps are configured; scroll down before tapping if `bounds` height is `0`.

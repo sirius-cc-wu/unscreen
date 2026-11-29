@@ -1,14 +1,11 @@
 //! Minimalist preset picker view offering discrete focus durations to eliminate decision fatigue.
 
 use dioxus::prelude::*;
-use unscreen_core::{DurationPreset, InstalledApp};
+use unscreen_core::DurationPreset;
 
 #[component]
 pub fn PresetPickerView(
-    pinned_apps: Vec<InstalledApp>,
     on_select: EventHandler<DurationPreset>,
-    on_launch_app: EventHandler<InstalledApp>,
-    on_open_all_apps: EventHandler<()>,
     on_open_manage_apps: EventHandler<()>,
     on_open_history: EventHandler<()>,
 ) -> Element {
@@ -29,7 +26,7 @@ pub fn PresetPickerView(
                 }
             }
 
-            // Duration Presets Grid + Pinned Utility Apps
+            // Duration Presets Grid
             div {
                 style: "width: 100%; max-width: 320px; margin: 24px auto; display: flex; flex-direction: column; gap: 24px;",
 
@@ -44,40 +41,11 @@ pub fn PresetPickerView(
                         }
                     }
                 }
-
-                if !pinned_apps.is_empty() {
-                    div {
-                        style: "border-top: 1px solid #1a1a1a; padding-top: 16px; display: flex; flex-direction: column; gap: 4px;",
-                        span {
-                            style: "font-size: 0.75rem; color: #555555; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 6px;",
-                            "Pinned"
-                        }
-                        for app in pinned_apps.into_iter() {
-                            {
-                                let key_str = format!("{}/{}", app.package_name, app.activity_name);
-                                let label = app.label.clone();
-                                rsx! {
-                                    button {
-                                        key: "{key_str}",
-                                        style: "background-color: transparent; color: #ffffff; border: none; border-bottom: 1px solid #111111; text-align: left; padding: 10px 2px; font-size: 1.05rem; font-weight: 400; cursor: pointer; width: 100%;",
-                                        onclick: move |_| on_launch_app.call(app.clone()),
-                                        "{label}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             // Footer Navigation
             footer {
                 style: "display: flex; justify-content: center; gap: 20px; flex-wrap: wrap;",
-                button {
-                    style: "background-color: transparent; color: #aaaaaa; border: none; font-size: 0.9rem; cursor: pointer; text-decoration: underline; padding: 8px 6px;",
-                    onclick: move |_| on_open_all_apps.call(()),
-                    "All Apps"
-                }
                 button {
                     style: "background-color: transparent; color: #777777; border: none; font-size: 0.9rem; cursor: pointer; text-decoration: underline; padding: 8px 6px;",
                     onclick: move |_| on_open_manage_apps.call(()),
