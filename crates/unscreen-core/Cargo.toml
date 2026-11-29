@@ -1,6 +1,6 @@
 [package]
 name = "unscreen-core"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Pure Rust core domain models, monotonic countdown math, and atomic JSON storage for Unscreen Focus App"
 
