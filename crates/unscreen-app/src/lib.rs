@@ -56,11 +56,39 @@ fn handle_app_launch(
     }
 }
 
-fn render_all_apps(
+fn render_preset_picker(mut coordinator: Signal<SessionCoordinator>) -> Element {
+    rsx! {
+        PresetPickerView {
+            on_select: move |preset| {
+                let now_millis = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let _ = coordinator.write().start_session(preset, now_millis);
+            },
+            on_open_manage_apps: move |_| {
+                let _ = coordinator.write().navigate_to(ViewRoute::ManageApps);
+            },
+            on_open_history: move |_| {
+                let _ = coordinator.write().navigate_to(ViewRoute::History);
+            },
+        }
+    }
+}
+
+fn render_all_apps_if_active(
     mut coordinator: Signal<SessionCoordinator>,
     pause_tick: Signal<Option<u32>>,
-    apps: Vec<InstalledApp>,
 ) -> Element {
+    let all_apps = {
+        let coord_read = coordinator.read();
+        coord_read
+            .active_session()
+            .map(|_| coord_read.visible_apps().1)
+    };
+    let Some(apps) = all_apps else {
+        return render_preset_picker(coordinator);
+    };
     rsx! {
         AllAppsView {
             apps: apps,
@@ -164,13 +192,18 @@ pub fn App() -> Element {
                     let remaining_secs = active.last_known_remaining_secs;
                     let preset = active.preset;
                     let show_friction_dialog = coord_read.friction_dialog_open();
+                    let (pinned_apps, _) = coord_read.visible_apps();
                     drop(coord_read);
 
                     rsx! {
                         ActiveSessionView {
                             remaining_secs: remaining_secs,
                             preset: preset,
+                            pinned_apps: pinned_apps,
                             show_friction_dialog: show_friction_dialog,
+                            on_launch_app: move |app| {
+                                handle_app_launch(coordinator, pause_tick, app);
+                            },
                             on_toggle_friction: move |open| {
                                 coordinator.write().set_friction_dialog_open(open);
                             },
@@ -183,38 +216,13 @@ pub fn App() -> Element {
                         }
                     }
                 } else {
-                    let (pinned_apps, _) = coord_read.visible_apps();
                     drop(coord_read);
-                    rsx! {
-                        PresetPickerView {
-                            pinned_apps: pinned_apps,
-                            on_select: move |preset| {
-                                let now_millis = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .unwrap_or(0);
-                                let _ = coordinator.write().start_session(preset, now_millis);
-                            },
-                            on_launch_app: move |app| {
-                                handle_app_launch(coordinator, pause_tick, app);
-                            },
-                            on_open_all_apps: move |_| {
-                                let _ = coordinator.write().navigate_to(ViewRoute::AllApps);
-                            },
-                            on_open_manage_apps: move |_| {
-                                let _ = coordinator.write().navigate_to(ViewRoute::ManageApps);
-                            },
-                            on_open_history: move |_| {
-                                let _ = coordinator.write().navigate_to(ViewRoute::History);
-                            },
-                        }
-                    }
+                    render_preset_picker(coordinator)
                 }
             }
             ViewRoute::AllApps => {
-                let (_, all_apps) = coord_read.visible_apps();
                 drop(coord_read);
-                render_all_apps(coordinator, pause_tick, all_apps)
+                render_all_apps_if_active(coordinator, pause_tick)
             }
             ViewRoute::ManageApps => {
                 let apps: Vec<(InstalledApp, AppPolicy)> = coord_read
@@ -266,9 +274,8 @@ pub fn App() -> Element {
                         }
                     }
                 } else {
-                    let (_, all_apps) = coord_read.visible_apps();
                     drop(coord_read);
-                    render_all_apps(coordinator, pause_tick, all_apps)
+                    render_all_apps_if_active(coordinator, pause_tick)
                 }
             }
             ViewRoute::History => {
