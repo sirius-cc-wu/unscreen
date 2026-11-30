@@ -1,11 +1,12 @@
 //! Domain models and monotonic countdown math integration tests for unscreen-core.
 
+use std::collections::VecDeque;
 use unscreen_core::{
-    aggregate_daily_totals, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
-    format_relative_epoch_day, sort_installed_apps, AppPolicy, DailySummary, DurationPreset,
-    FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent, MockPlatformServices,
-    PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionState,
-    SessionTickResult,
+    aggregate_daily_totals, enqueue_nav_event, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
+    format_relative_epoch_day, requeue_nav_event, sort_installed_apps, AppPolicy, DailySummary,
+    DurationPreset, FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent,
+    MockPlatformServices, PlatformError, PlatformServices, SessionLog, SessionRestoreResult,
+    SessionState, SessionTickResult, MAX_NAV_EVENTS,
 };
 
 /// AC-1.1: Initializing FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000)
@@ -412,4 +413,68 @@ fn test_mock_platform_launcher_methods() {
         mock.launch_app("com.example.camera", "com.example.camera.Main"),
         Err(PlatformError::Launcher(_))
     ));
+}
+
+#[test]
+fn test_nav_event_queue_bounds_drop_oldest_and_preserve_newer_tail() {
+    assert_eq!(MAX_NAV_EVENTS, 64);
+
+    // 1. enqueue_nav_event drops oldest front events when full
+    let mut queue = VecDeque::new();
+    for _ in 0..MAX_NAV_EVENTS {
+        enqueue_nav_event(&mut queue, LauncherNavEvent::Home);
+    }
+    assert_eq!(queue.len(), MAX_NAV_EVENTS);
+
+    enqueue_nav_event(&mut queue, LauncherNavEvent::Back);
+    assert_eq!(queue.len(), MAX_NAV_EVENTS);
+    assert_eq!(queue.back(), Some(&LauncherNavEvent::Back));
+    assert_eq!(
+        queue
+            .iter()
+            .filter(|&&e| e == LauncherNavEvent::Home)
+            .count(),
+        MAX_NAV_EVENTS - 1
+    );
+
+    // 2. Pre-populated queue > MAX_NAV_EVENTS shrinks down to MAX_NAV_EVENTS on enqueue
+    let mut oversized = VecDeque::from(vec![LauncherNavEvent::Home; MAX_NAV_EVENTS + 5]);
+    enqueue_nav_event(&mut oversized, LauncherNavEvent::Resume);
+    assert_eq!(oversized.len(), MAX_NAV_EVENTS);
+    assert_eq!(oversized.back(), Some(&LauncherNavEvent::Resume));
+
+    // 3. requeue_nav_event pushes to front below capacity, drops incoming stale event when full
+    let mut requeue_q = VecDeque::new();
+    for _ in 0..(MAX_NAV_EVENTS - 2) {
+        enqueue_nav_event(&mut requeue_q, LauncherNavEvent::Home);
+    }
+    enqueue_nav_event(&mut requeue_q, LauncherNavEvent::Pause);
+    enqueue_nav_event(&mut requeue_q, LauncherNavEvent::Resume);
+    assert_eq!(requeue_q.len(), MAX_NAV_EVENTS);
+
+    // Full queue: incoming stale Back is dropped as a no-op; newer Pause/Resume at back remain intact
+    requeue_nav_event(&mut requeue_q, LauncherNavEvent::Back);
+    assert_eq!(requeue_q.len(), MAX_NAV_EVENTS);
+    assert_eq!(requeue_q.front(), Some(&LauncherNavEvent::Home));
+    assert_eq!(requeue_q[MAX_NAV_EVENTS - 2], LauncherNavEvent::Pause);
+    assert_eq!(requeue_q[MAX_NAV_EVENTS - 1], LauncherNavEvent::Resume);
+
+    // Below capacity: requeue pushes to front
+    let popped = requeue_q.pop_front();
+    assert_eq!(popped, Some(LauncherNavEvent::Home));
+    requeue_nav_event(&mut requeue_q, LauncherNavEvent::Back);
+    assert_eq!(requeue_q.len(), MAX_NAV_EVENTS);
+    assert_eq!(requeue_q.front(), Some(&LauncherNavEvent::Back));
+
+    // 4. MockPlatformServices wires push_nav_event and requeue_nav_event through the bounded helpers
+    let mock = MockPlatformServices::new();
+    for _ in 0..(MAX_NAV_EVENTS - 1) {
+        mock.push_nav_event(LauncherNavEvent::Home);
+    }
+    mock.push_nav_event(LauncherNavEvent::Pause);
+    mock.requeue_nav_event(LauncherNavEvent::Back);
+    let drained: Vec<_> = std::iter::from_fn(|| mock.poll_nav_event()).collect();
+    assert_eq!(drained.len(), MAX_NAV_EVENTS);
+    assert_eq!(drained.first(), Some(&LauncherNavEvent::Home));
+    assert_eq!(drained.last(), Some(&LauncherNavEvent::Pause));
 }

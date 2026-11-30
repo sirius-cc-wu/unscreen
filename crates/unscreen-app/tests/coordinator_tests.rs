@@ -1,15 +1,12 @@
 use std::cell::Cell;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tempfile::tempdir;
-use unscreen_app::coordinator::{
-    CoordinatorError, LaunchOutcome, SessionCoordinator, ViewRoute, VisibleApps,
-};
+use unscreen_app::coordinator::{CoordinatorError, SessionCoordinator, ViewRoute, VisibleApps};
 use unscreen_app::platform::DesktopMockPlatform;
 use unscreen_app::NavCoordinatorHost;
 use unscreen_core::{
     AppPolicy, DurationPreset, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent,
-    PlatformError, PlatformServices, SessionRestoreResult, SessionState, SessionTickResult,
+    PlatformError, SessionRestoreResult, SessionState, SessionTickResult,
 };
 
 #[test]
@@ -481,15 +478,13 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
     assert_eq!(coord.app_policy("com.example.alpha"), AppPolicy::Normal);
     assert_eq!(coord.launcher_config().policies.len(), 3);
 
-    // Idle visible_apps: work = [Camera], occasional = [Maps], all = [alpha, Camera, Maps, YouTube]
-    assert_eq!(
-        coord.visible_apps(),
-        VisibleApps {
-            work_apps: vec![camera.clone()],
-            occasional_apps: vec![maps.clone()],
-            all_apps: vec![alpha.clone(), camera.clone(), maps.clone(), youtube.clone()],
-        }
-    );
+    // Idle visible_apps returns empty lists (L11, OC-L2) and AllApps route is rejected (L1)
+    assert_eq!(coord.visible_apps(), VisibleApps::default());
+    assert!(matches!(
+        coord.navigate_to(ViewRoute::AllApps),
+        Err(CoordinatorError::NoActiveSession)
+    ));
+    assert_eq!(coord.current_route(), ViewRoute::Home);
 
     // Restart coordinator and verify persisted config reloads on new() and restore_on_launch()
     let mut restarted = SessionCoordinator::new(store.clone(), platform.clone());
@@ -572,13 +567,14 @@ fn test_launcher_corrupt_config_boot_fallback() {
 }
 
 #[test]
-fn test_launcher_oc_l4_l5_deliberate_pause_and_saturating_duration() {
+fn test_launcher_oc_l4_session_gated_app_launch_and_distracting_block() {
     let tmp = tempdir().expect("tempdir");
     let store = JsonStore::new(tmp.path()).expect("store");
     let platform = Arc::new(DesktopMockPlatform::new());
 
     let camera = sample_app("com.example.camera", "CameraMain", "Camera");
     let maps = sample_app("com.example.maps", "MapsMain", "Maps");
+    let notes = sample_app("com.example.notes", "NotesMain", "Notes");
     let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
 
     let mut coord = SessionCoordinator::new(store, platform.clone());
@@ -592,130 +588,53 @@ fn test_launcher_oc_l4_l5_deliberate_pause_and_saturating_duration() {
         .set_app_policy("com.youtube", AppPolicy::Distracting)
         .expect("mark youtube distracting");
 
-    // 1. Work and Occasional apps launch immediately, reset route to Home, and collapse drawer
-    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
-    let t0 = Instant::now();
-    let outcome = coord
-        .request_app_launch(camera, t0)
-        .expect("launch work app");
-    assert_eq!(outcome, LaunchOutcome::Launched);
-    assert_eq!(coord.current_route(), ViewRoute::Home);
-    assert_eq!(
-        *platform.launched_apps.lock().unwrap(),
-        vec![("com.example.camera".into(), "CameraMain".into())]
-    );
+    // 1. Idle request_app_launch rejects Work, Occasional, Normal, and Distracting with NoActiveSession
+    for app in [&camera, &maps, &notes, &youtube] {
+        assert!(matches!(
+            coord.request_app_launch(app.clone()),
+            Err(CoordinatorError::NoActiveSession)
+        ));
+    }
+    assert!(platform.launched_apps.lock().unwrap().is_empty());
 
-    coord.set_occasional_drawer_open(true);
-    let occasional_outcome = coord
-        .request_app_launch(maps, t0)
-        .expect("launch occasional app");
-    assert_eq!(occasional_outcome, LaunchOutcome::Launched);
-    assert_eq!(coord.current_route(), ViewRoute::Home);
-    assert!(!coord.occasional_drawer_open());
-    assert_eq!(platform.launched_apps.lock().unwrap().len(), 2);
-
-    // 2. Confirming with no pending pause returns NoPendingPause
-    assert!(matches!(
-        coord.confirm_deliberate_pause(t0),
-        Err(CoordinatorError::NoPendingPause)
-    ));
-    assert_eq!(coord.pause_remaining_secs(t0), None);
-
-    // 3. Distracting app outside focus initiates 5s DeliberatePause
-    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
-    let started_at = t0 + Duration::from_secs(10);
-    let outcome = coord
-        .request_app_launch(youtube.clone(), started_at)
-        .expect("trigger pause");
-    assert_eq!(outcome, LaunchOutcome::PendingPause);
-    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    assert_eq!(coord.pending_pause().map(|p| &p.app), Some(&youtube));
-
-    // Backward Instant / earlier timestamp saturates via saturating_duration_since
-    assert_eq!(coord.pause_remaining_secs(t0), Some(5));
-    assert!(matches!(
-        coord.confirm_deliberate_pause(t0),
-        Err(CoordinatorError::PauseNotElapsed)
-    ));
-
-    // At +4s, still 1s remaining and PauseNotElapsed
-    let t_4s = started_at + Duration::from_secs(4);
-    assert_eq!(coord.pause_remaining_secs(t_4s), Some(1));
-    assert!(matches!(
-        coord.confirm_deliberate_pause(t_4s),
-        Err(CoordinatorError::PauseNotElapsed)
-    ));
-    assert_eq!(platform.launched_apps.lock().unwrap().len(), 2);
-
-    // At +5s, remaining is 0 and confirm launches YouTube and resets route to Home
-    let t_5s = started_at + Duration::from_secs(5);
-    assert_eq!(coord.pause_remaining_secs(t_5s), Some(0));
-    coord
-        .confirm_deliberate_pause(t_5s)
-        .expect("confirm after 5s");
-    assert!(coord.pending_pause().is_none());
-    assert_eq!(coord.current_route(), ViewRoute::Home);
-    assert_eq!(platform.launched_apps.lock().unwrap().len(), 3);
-    assert_eq!(
-        platform.launched_apps.lock().unwrap()[2],
-        ("com.youtube".into(), "YouTubeMain".into())
-    );
-
-    // 4. During active focus session, Distracting app launch is BlockedDuringFocus
+    // 2. During active focus session: Distracting is BlockedDuringFocus; Work/Occasional/Normal launch cleanly
     coord
         .start_session(DurationPreset::TenMinutes, 1_000_000)
         .expect("start session");
     assert!(matches!(
-        coord.request_app_launch(youtube, t_5s),
+        coord.request_app_launch(youtube),
         Err(CoordinatorError::BlockedDuringFocus)
     ));
-    assert!(coord.pending_pause().is_none());
+    assert!(platform.launched_apps.lock().unwrap().is_empty());
+
+    let mut expected_launches = Vec::new();
+    for app in [camera, maps, notes] {
+        coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
+        coord.set_occasional_drawer_open(true);
+        coord
+            .request_app_launch(app.clone())
+            .expect("launch allowed app during focus");
+        assert_eq!(coord.current_route(), ViewRoute::Home);
+        assert!(!coord.occasional_drawer_open());
+        expected_launches.push((app.package_name, app.activity_name));
+    }
+    assert_eq!(*platform.launched_apps.lock().unwrap(), expected_launches);
 }
 
 #[test]
-fn test_launcher_oc_l5b_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
+fn test_launcher_oc_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
     let tmp = tempdir().expect("tempdir");
     let store = JsonStore::new(tmp.path()).expect("store");
     let platform = Arc::new(DesktopMockPlatform::new());
 
-    let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
     let mut coord = SessionCoordinator::new(store.clone(), platform.clone());
-    coord
-        .set_app_policy("com.youtube", AppPolicy::Distracting)
-        .expect("mark distracting");
 
     // poll_nav_event delegates to platform
     platform.push_nav_event(LauncherNavEvent::Home);
     assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Home));
     assert_eq!(coord.poll_nav_event(), None);
 
-    // Cancel deliberate pause returns to AllApps
-    let t0 = Instant::now();
-    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
-    coord
-        .request_app_launch(youtube.clone(), t0)
-        .expect("start pause");
-    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    coord.cancel_deliberate_pause();
-    assert!(coord.pending_pause().is_none());
-    assert_eq!(coord.current_route(), ViewRoute::AllApps);
-
-    // on_pause_lifecycle aborts active deliberate pause
-    coord
-        .request_app_launch(youtube.clone(), t0)
-        .expect("start pause");
-    coord.on_pause_lifecycle();
-    assert!(coord.pending_pause().is_none());
-    assert_eq!(coord.current_route(), ViewRoute::AllApps);
-
-    // on_back_pressed from DeliberatePause -> AllApps -> Home -> no-op on Home
-    coord
-        .request_app_launch(youtube.clone(), t0)
-        .expect("start pause");
-    coord.on_back_pressed();
-    assert_eq!(coord.current_route(), ViewRoute::AllApps);
-    coord.on_back_pressed();
-    assert_eq!(coord.current_route(), ViewRoute::Home);
+    // Root Home on_back_pressed() is a no-op
     coord.on_back_pressed();
     assert_eq!(coord.current_route(), ViewRoute::Home);
 
@@ -730,12 +649,13 @@ fn test_launcher_oc_l5b_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
     coord.on_back_pressed();
     assert_eq!(coord.current_route(), ViewRoute::Home);
 
-    // on_home_pressed clears pending_pause and friction_dialog_open, returns to Home
-    coord.request_app_launch(youtube, t0).expect("start pause");
+    // on_home_pressed clears friction_dialog_open and occasional_drawer_open, returns to Home
+    coord.navigate_to(ViewRoute::History).expect("nav history");
     coord.set_friction_dialog_open(true);
+    coord.set_occasional_drawer_open(true);
     coord.on_home_pressed();
-    assert!(coord.pending_pause().is_none());
     assert!(!coord.friction_dialog_open());
+    assert!(!coord.occasional_drawer_open());
     assert_eq!(coord.current_route(), ViewRoute::Home);
 
     // During active session: friction dialog closes first on Back before route changes
@@ -780,26 +700,30 @@ fn test_launcher_oc_l5b_l6_l7_l8_navigation_and_lifecycle_reconciliation() {
     assert_eq!(restored.current_route(), ViewRoute::Home);
 }
 
+fn assert_nav_predicates(coord: &SessionCoordinator, expected: [bool; 4]) {
+    assert_eq!(
+        [
+            coord.should_apply_nav_event(LauncherNavEvent::Home),
+            coord.should_apply_nav_event(LauncherNavEvent::Back),
+            coord.should_apply_nav_event(LauncherNavEvent::Pause),
+            coord.should_apply_nav_event(LauncherNavEvent::Resume),
+        ],
+        expected
+    );
+}
+
 #[test]
 fn test_should_apply_nav_event_noop_and_active_transitions() {
     let tmp = tempdir().expect("tempdir");
     let store = JsonStore::new(tmp.path()).expect("store");
     let platform = Arc::new(DesktopMockPlatform::new());
-    let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
 
     let mut coord = SessionCoordinator::new(store, platform);
-    coord
-        .set_app_policy("com.youtube", AppPolicy::Distracting)
-        .expect("mark distracting");
 
-    // On Home route with no pending pause, no friction dialog, no active/completed session:
+    // On Home route with no friction dialog, no active/completed session:
     assert_eq!(coord.current_route(), ViewRoute::Home);
-    assert!(coord.pending_pause().is_none());
     assert!(!coord.friction_dialog_open());
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Home));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Back));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    assert_nav_predicates(&coord, [false, false, false, false]);
 
     // Completed session on Home: Back returns true (to dismiss), Home returns false
     coord
@@ -808,44 +732,30 @@ fn test_should_apply_nav_event_noop_and_active_transitions() {
     coord.tick(1600).expect("complete");
     assert!(coord.completed_session().is_some());
     assert_eq!(coord.current_route(), ViewRoute::Home);
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Home));
-    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    assert_nav_predicates(&coord, [false, true, false, false]);
 
     coord.dismiss_completion().expect("dismiss");
 
     // Modal open: both Home and Back return true; Pause and Resume return false
     coord.set_friction_dialog_open(true);
-    assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
-    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    assert_nav_predicates(&coord, [true, true, false, false]);
     coord.set_friction_dialog_open(false);
 
-    // Sub-route navigation: Home and Back return true; Pause and Resume return false
-    for route in [
-        ViewRoute::AllApps,
-        ViewRoute::ManageApps,
-        ViewRoute::History,
-    ] {
-        coord.navigate_to(route).expect("nav subroute");
-        assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
-        assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
-        assert!(!coord.should_apply_nav_event(LauncherNavEvent::Pause));
-        assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    // Idle sub-route navigation: Home and Back return true; Pause and Resume return false
+    for route in [ViewRoute::ManageApps, ViewRoute::History] {
+        coord.navigate_to(route).expect("nav idle subroute");
+        assert_nav_predicates(&coord, [true, true, false, false]);
     }
+    coord.navigate_to(ViewRoute::Home).expect("return home");
 
-    // Deliberate pause: Pause, Home, Back return true; Resume returns false
+    // Active-session sub-route navigation: AllApps and History return Home/Back = true
     coord
-        .request_app_launch(youtube, Instant::now())
-        .expect("launch");
-    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    assert!(coord.pending_pause().is_some());
-    assert!(coord.should_apply_nav_event(LauncherNavEvent::Pause));
-    assert!(coord.should_apply_nav_event(LauncherNavEvent::Home));
-    assert!(coord.should_apply_nav_event(LauncherNavEvent::Back));
-    assert!(!coord.should_apply_nav_event(LauncherNavEvent::Resume));
+        .start_session(DurationPreset::TenMinutes, 2_000_000)
+        .expect("start active");
+    for route in [ViewRoute::AllApps, ViewRoute::History] {
+        coord.navigate_to(route).expect("nav active subroute");
+        assert_nav_predicates(&coord, [true, true, false, false]);
+    }
 }
 
 #[test]
@@ -885,85 +795,6 @@ fn test_backgrounded_poll_nav_event_gating() {
     assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Back));
     assert_eq!(coord.poll_nav_event(), Some(LauncherNavEvent::Home));
     assert_eq!(coord.poll_nav_event(), None);
-}
-
-#[test]
-fn test_foreground_continuity_and_epoch_in_confirm_deliberate_pause() {
-    let tmp = tempdir().expect("tempdir");
-    let store = JsonStore::new(tmp.path()).expect("store");
-    let platform = Arc::new(DesktopMockPlatform::new());
-    let youtube = sample_app("com.youtube", "YouTubeMain", "YouTube");
-
-    let mut coord = SessionCoordinator::new(store.clone(), platform.clone());
-    coord
-        .set_app_policy("com.youtube", AppPolicy::Distracting)
-        .expect("mark distracting");
-
-    // 1. Returns BlockedDuringFocus when active_session is running
-    coord
-        .start_session(DurationPreset::TenMinutes, 1_000_000)
-        .expect("start");
-    let err = coord.confirm_deliberate_pause(Instant::now());
-    assert!(matches!(err, Err(CoordinatorError::BlockedDuringFocus)));
-    coord.abandon(1050).expect("abandon");
-
-    // 2. Returns NoPendingPause and clears pending_pause when platform is backgrounded
-    let t0 = Instant::now();
-    coord
-        .request_app_launch(youtube.clone(), t0)
-        .expect("pause");
-    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    assert!(coord.pending_pause().is_some());
-
-    platform.set_foreground(false);
-    assert_eq!(
-        coord.pause_remaining_secs(t0 + Duration::from_secs(6)),
-        None
-    );
-    let bg_err = coord.confirm_deliberate_pause(t0 + Duration::from_secs(6));
-    assert!(matches!(bg_err, Err(CoordinatorError::NoPendingPause)));
-    assert!(coord.pending_pause().is_none());
-    assert_eq!(coord.current_route(), ViewRoute::AllApps);
-
-    // 3. Invalidation across background -> foreground cycle via foreground_epoch
-    // (without polling or draining nav events)
-    platform.set_foreground(true);
-    let t1 = Instant::now();
-    coord
-        .request_app_launch(youtube.clone(), t1)
-        .expect("pause 2");
-    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    assert!(coord.pending_pause().is_some());
-    assert_eq!(coord.pause_remaining_secs(t1), Some(5));
-
-    // Background and restore foreground: increments foreground_epoch twice
-    platform.set_foreground(false);
-    platform.set_foreground(true);
-
-    // Even though now is past 5s, epoch mismatch causes pause_remaining_secs to return None
-    assert_eq!(
-        coord.pause_remaining_secs(t1 + Duration::from_secs(6)),
-        None
-    );
-
-    // confirm_deliberate_pause returns NoPendingPause and aborts the pause
-    let stale_err = coord.confirm_deliberate_pause(t1 + Duration::from_secs(6));
-    assert!(matches!(stale_err, Err(CoordinatorError::NoPendingPause)));
-    assert!(coord.pending_pause().is_none());
-    assert_eq!(coord.current_route(), ViewRoute::AllApps);
-
-    // 4. Calling set_foreground(true) when already foregrounded leaves epoch unchanged
-    // and preserves active deliberate pause countdown and confirmation
-    let t2 = Instant::now();
-    coord.request_app_launch(youtube, t2).expect("pause 3");
-    assert_eq!(coord.current_route(), ViewRoute::DeliberatePause);
-    let epoch_before = platform.foreground_epoch();
-    platform.set_foreground(true);
-    assert_eq!(platform.foreground_epoch(), epoch_before);
-    assert_eq!(coord.pause_remaining_secs(t2), Some(5));
-    let ok = coord.confirm_deliberate_pause(t2 + Duration::from_secs(5));
-    assert!(ok.is_ok());
-    assert_eq!(coord.current_route(), ViewRoute::Home);
 }
 
 #[test]
@@ -1105,7 +936,7 @@ fn test_oc_l9_mid_drain_backgrounding_requeues_and_breaks_with_zero_writes() {
     let mut coord = SessionCoordinator::new(store, platform.clone());
     let sorted = coord.query_sorted_installed_apps().expect("query");
     coord.apply_sorted_installed_apps(sorted);
-    coord.navigate_to(ViewRoute::AllApps).expect("nav all apps");
+    coord.navigate_to(ViewRoute::History).expect("nav history");
 
     // Modify installed apps on mock platform so Resume would write if not guarded
     platform.set_installed_apps(vec![alpha.clone(), youtube]);
@@ -1140,8 +971,8 @@ fn test_oc_l9_mid_drain_backgrounding_requeues_and_breaks_with_zero_writes() {
     );
     assert_eq!(
         host.coord.current_route(),
-        ViewRoute::AllApps,
-        "Route must remain AllApps when Home is requeued on backgrounding"
+        ViewRoute::History,
+        "Route must remain History when Home is requeued on backgrounding"
     );
     assert_eq!(
         host.coord.installed_apps(),

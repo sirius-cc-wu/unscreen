@@ -10,20 +10,18 @@ pub mod views;
 
 pub use components::FrictionDialog;
 pub use coordinator::{
-    reconcile_nav_wakeup, refresh_installed_apps_if_changed, CoordinatorError, LaunchOutcome,
-    NavCoordinatorHost, PendingDeliberatePause, SessionCoordinator, SortedInstalledApps, ViewRoute,
-    VisibleApps,
+    reconcile_nav_wakeup, refresh_installed_apps_if_changed, CoordinatorError, NavCoordinatorHost,
+    SessionCoordinator, SortedInstalledApps, ViewRoute, VisibleApps,
 };
 pub use platform::DesktopMockPlatform;
 pub use views::{
-    ActiveSessionView, AllAppsView, CompletionView, DeliberatePauseView, HistoryView,
-    ManageAppsView, PresetPickerView,
+    ActiveSessionView, AllAppsView, CompletionView, HistoryView, ManageAppsView, PresetPickerView,
 };
 
 use dioxus::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unscreen_core::{AppPolicy, InstalledApp, JsonStore};
 
 fn current_epoch_secs() -> u64 {
@@ -43,17 +41,9 @@ impl NavCoordinatorHost for Signal<SessionCoordinator> {
     }
 }
 
-fn handle_app_launch(
-    mut coordinator: Signal<SessionCoordinator>,
-    mut pause_tick: Signal<Option<u32>>,
-    app: InstalledApp,
-) {
-    match coordinator.write().request_app_launch(app, Instant::now()) {
-        Ok(LaunchOutcome::PendingPause) => pause_tick.set(Some(5)),
-        Ok(LaunchOutcome::Launched) => {}
-        Err(err) => {
-            coordinator::log_unexpected_coordinator_error("request_app_launch failed", &err);
-        }
+fn handle_app_launch(mut coordinator: Signal<SessionCoordinator>, app: InstalledApp) {
+    if let Err(err) = coordinator.write().request_app_launch(app) {
+        coordinator::log_unexpected_coordinator_error("request_app_launch failed", &err);
     }
 }
 
@@ -77,10 +67,7 @@ fn render_preset_picker(mut coordinator: Signal<SessionCoordinator>) -> Element 
     }
 }
 
-fn render_all_apps_if_active(
-    mut coordinator: Signal<SessionCoordinator>,
-    pause_tick: Signal<Option<u32>>,
-) -> Element {
+fn render_all_apps_if_active(mut coordinator: Signal<SessionCoordinator>) -> Element {
     let all_apps = {
         let coord_read = coordinator.read();
         coord_read
@@ -94,7 +81,7 @@ fn render_all_apps_if_active(
         AllAppsView {
             apps: apps,
             on_launch_app: move |app| {
-                handle_app_launch(coordinator, pause_tick, app);
+                handle_app_launch(coordinator, app);
             },
             on_back: move |_| {
                 let _ = coordinator.write().navigate_to(ViewRoute::Home);
@@ -134,8 +121,6 @@ pub fn App() -> Element {
         coord
     });
 
-    let mut pause_tick = use_signal(|| Some(5u32));
-
     use_context_provider(|| coordinator);
 
     // 2Hz tick & immediate native navigation/lifecycle event loop
@@ -162,13 +147,6 @@ pub fn App() -> Element {
             if coordinator.peek().is_foreground() {
                 let now_secs = current_epoch_secs();
                 reconcile_nav_wakeup(&mut coordinator, now_secs);
-
-                if coordinator.peek().is_foreground() {
-                    let current_rem = coordinator.peek().pause_remaining_secs(Instant::now());
-                    if current_rem.is_some() && current_rem != *pause_tick.peek() {
-                        pause_tick.set(current_rem);
-                    }
-                }
             }
         }
     });
@@ -206,7 +184,7 @@ pub fn App() -> Element {
                             show_occasional: show_occasional,
                             show_friction_dialog: show_friction_dialog,
                             on_launch_app: move |app| {
-                                handle_app_launch(coordinator, pause_tick, app);
+                                handle_app_launch(coordinator, app);
                             },
                             on_toggle_occasional: move |open| {
                                 coordinator.write().set_occasional_drawer_open(open);
@@ -229,7 +207,7 @@ pub fn App() -> Element {
             }
             ViewRoute::AllApps => {
                 drop(coord_read);
-                render_all_apps_if_active(coordinator, pause_tick)
+                render_all_apps_if_active(coordinator)
             }
             ViewRoute::ManageApps => {
                 let apps: Vec<(InstalledApp, AppPolicy)> = coord_read
@@ -254,35 +232,6 @@ pub fn App() -> Element {
                             let _ = coordinator.write().navigate_to(ViewRoute::Home);
                         },
                     }
-                }
-            }
-            ViewRoute::DeliberatePause => {
-                let remaining_secs = (*pause_tick.read()).unwrap_or(5);
-                if let Some(pending) = coord_read.pending_pause() {
-                    let app = pending.app.clone();
-                    drop(coord_read);
-                    rsx! {
-                        DeliberatePauseView {
-                            app: app,
-                            remaining_secs: remaining_secs,
-                            on_confirm: move |_| {
-                                if let Err(err) =
-                                    coordinator.write().confirm_deliberate_pause(Instant::now())
-                                {
-                                    coordinator::log_unexpected_coordinator_error(
-                                        "confirm_deliberate_pause failed",
-                                        &err,
-                                    );
-                                }
-                            },
-                            on_cancel: move |_| {
-                                coordinator.write().cancel_deliberate_pause();
-                            },
-                        }
-                    }
-                } else {
-                    drop(coord_read);
-                    render_all_apps_if_active(coordinator, pause_tick)
                 }
             }
             ViewRoute::History => {

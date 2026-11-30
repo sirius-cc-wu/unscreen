@@ -2,8 +2,26 @@
 
 use crate::models::{InstalledApp, SessionId};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Maximum number of queued navigation/lifecycle events retained in the platform queue.
+pub const MAX_NAV_EVENTS: usize = 64;
+
+/// Appends an event to the back of `queue`, dropping oldest front entries so `queue.len() <= MAX_NAV_EVENTS`.
+pub fn enqueue_nav_event(queue: &mut VecDeque<LauncherNavEvent>, event: LauncherNavEvent) {
+    while queue.len() >= MAX_NAV_EVENTS {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+}
+
+/// Requeues an unhandled event at the front of `queue` unless the queue is already at capacity.
+pub fn requeue_nav_event(queue: &mut VecDeque<LauncherNavEvent>, event: LauncherNavEvent) {
+    if queue.len() < MAX_NAV_EVENTS {
+        queue.push_front(event);
+    }
+}
 
 /// Navigation and lifecycle events delivered from the host launcher activity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,11 +77,6 @@ pub trait PlatformServices: Send + Sync {
         true
     }
 
-    /// Queries the monotonically increasing foreground epoch counter (default 0).
-    fn foreground_epoch(&self) -> u64 {
-        0
-    }
-
     /// Requeues an unhandled navigation/lifecycle event at the front of the queue.
     fn requeue_nav_event(&self, _event: LauncherNavEvent) {}
 
@@ -98,7 +111,6 @@ pub struct MockPlatformServices {
     pub notification_cancel_count: Mutex<usize>,
     pub fail_alarm: Mutex<bool>,
     pub foreground: Arc<AtomicBool>,
-    pub foreground_epoch: AtomicU64,
     pub utc_offset_secs: Arc<AtomicI32>,
     pub installed_apps: Mutex<Vec<InstalledApp>>,
     pub launched_apps: Mutex<Vec<(String, String)>>,
@@ -116,7 +128,6 @@ impl Default for MockPlatformServices {
             notification_cancel_count: Mutex::new(0),
             fail_alarm: Mutex::new(false),
             foreground: Arc::new(AtomicBool::new(true)),
-            foreground_epoch: AtomicU64::new(0),
             utc_offset_secs: Arc::new(AtomicI32::new(0)),
             installed_apps: Mutex::new(Vec::new()),
             launched_apps: Mutex::new(Vec::new()),
@@ -136,10 +147,7 @@ impl MockPlatformServices {
     }
 
     pub fn set_foreground(&self, val: bool) {
-        let prev = self.foreground.swap(val, Ordering::AcqRel);
-        if prev != val {
-            self.foreground_epoch.fetch_add(1, Ordering::AcqRel);
-        }
+        self.foreground.store(val, Ordering::Release);
     }
 
     pub fn set_utc_offset_secs(&self, offset: i32) {
@@ -154,10 +162,8 @@ impl MockPlatformServices {
     }
 
     pub fn push_nav_event(&self, event: LauncherNavEvent) {
-        self.nav_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(event);
+        let mut queue = self.nav_events.lock().unwrap_or_else(|e| e.into_inner());
+        enqueue_nav_event(&mut queue, event);
     }
 
     pub fn set_fail_launcher(&self, fail: bool) {
@@ -211,15 +217,9 @@ impl PlatformServices for MockPlatformServices {
         self.foreground.load(Ordering::Acquire)
     }
 
-    fn foreground_epoch(&self) -> u64 {
-        self.foreground_epoch.load(Ordering::Acquire)
-    }
-
     fn requeue_nav_event(&self, event: LauncherNavEvent) {
-        self.nav_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_front(event);
+        let mut queue = self.nav_events.lock().unwrap_or_else(|e| e.into_inner());
+        requeue_nav_event(&mut queue, event);
     }
 
     fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 {

@@ -14,24 +14,21 @@ use jni::objects::{GlobalRef, JObject, JValue};
 use jni::JavaVM;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use unscreen_core::{InstalledApp, LauncherNavEvent, PlatformError, PlatformServices, SessionId};
+use unscreen_core::{
+    enqueue_nav_event, requeue_nav_event, InstalledApp, LauncherNavEvent, PlatformError,
+    PlatformServices, SessionId,
+};
 
 /// Constant request code for completion alarm PendingIntent to ensure matching intent filters.
 const ALARM_REQUEST_CODE: i32 = 1001;
-
-/// Maximum number of queued navigation/lifecycle events retained before dropping the oldest.
-const MAX_NAV_EVENTS: usize = 64;
 
 /// Intent flags for launching an external app from ApplicationContext (`FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`).
 const LAUNCH_FLAGS: i32 = 0x10000000 | 0x00200000;
 
 /// Process-wide foreground lifecycle tracker synchronized via JNI hook.
 static IS_FOREGROUND: AtomicBool = AtomicBool::new(true);
-
-/// Monotonically increasing epoch counter incremented whenever `IS_FOREGROUND` transitions.
-static FOREGROUND_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide queue of launcher navigation and lifecycle events from `MainActivity`.
 static NAV_EVENTS: Mutex<VecDeque<LauncherNavEvent>> = Mutex::new(VecDeque::new());
@@ -47,18 +44,10 @@ pub fn nav_notify() -> &'static tokio::sync::Notify {
     NAV_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
-/// Appends an event to the queue, dropping the oldest if capped at `MAX_NAV_EVENTS`.
-fn enqueue_nav_event_locked(queue: &mut VecDeque<LauncherNavEvent>, event: LauncherNavEvent) {
-    if queue.len() >= MAX_NAV_EVENTS {
-        queue.pop_front();
-    }
-    queue.push_back(event);
-}
-
 /// Enqueues a navigation/lifecycle event, capping the queue at `MAX_NAV_EVENTS`, and wakes listeners if foregrounded.
 fn push_nav_event(event: LauncherNavEvent) {
     let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
-    enqueue_nav_event_locked(&mut queue, event);
+    enqueue_nav_event(&mut queue, event);
     let is_fg = IS_FOREGROUND.load(Ordering::Acquire);
     drop(queue);
     if is_fg {
@@ -88,8 +77,7 @@ pub extern "system" fn Java_com_unscreen_MainActivity_nativeSetForeground(
     let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     let prev = IS_FOREGROUND.swap(is_fg, Ordering::AcqRel);
     if prev != is_fg {
-        FOREGROUND_EPOCH.fetch_add(1, Ordering::AcqRel);
-        enqueue_nav_event_locked(
+        enqueue_nav_event(
             &mut queue,
             if is_fg {
                 LauncherNavEvent::Resume
@@ -497,15 +485,9 @@ impl PlatformServices for AndroidPlatformServices {
         IS_FOREGROUND.load(Ordering::Acquire)
     }
 
-    fn foreground_epoch(&self) -> u64 {
-        FOREGROUND_EPOCH.load(Ordering::Acquire)
-    }
-
     fn requeue_nav_event(&self, event: LauncherNavEvent) {
-        NAV_EVENTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_front(event);
+        let mut queue = NAV_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        requeue_nav_event(&mut queue, event);
     }
 
     fn local_timezone_offset_secs(&self, epoch_secs: u64) -> i32 {
