@@ -1,16 +1,17 @@
 ---
 type: "Contracts"
 title: "Unscreen Minimalist Launcher System Contracts"
-status: "draft"
+status: "accepted"
 generated:
   by: "thinker"
-  at: "2026-11-16T01:22:00+08:00"
+  at: "2026-12-01T01:45:00+08:00"
 ---
 
 # System Operation Contracts — Minimalist Launcher
 
-Governing ADR: [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md) (extending [ADR-001](../decisions/adr-001-cross-platform-architecture.md) and [ADR-002](../decisions/adr-002-canonical-dioxus-mobile-architecture.md))  
-Governing Requirements: [Launcher BDD Requirements](../requirements/launcher.md)
+Governing ADRs: [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md), [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) (extending [ADR-001](../decisions/adr-001-cross-platform-architecture.md), [ADR-002](../decisions/adr-002-canonical-dioxus-mobile-architecture.md), and [ADR-005](../decisions/adr-005-vendored-dioxus-lifecycle-recovery.md))  
+Governing Requirements: [Launcher BDD Requirements](../requirements/launcher.md)  
+Conformance Record: [Launcher Conformance Record](../verification/conformance-launcher.md)
 
 ---
 
@@ -27,7 +28,9 @@ pub struct InstalledApp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AppPolicy {
-    Pinned,
+    #[serde(alias = "Pinned")]
+    Work,
+    Occasional,
     #[default]
     Normal,
     Distracting,
@@ -73,25 +76,18 @@ pub enum ViewRoute {
     Home,
     AllApps,
     ManageApps,
-    DeliberatePause,
     History,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingDeliberatePause {
-    pub app: InstalledApp,
-    pub started_at: std::time::Instant,
-    pub foreground_epoch: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchOutcome {
-    Launched,
-    PendingPause,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortedInstalledApps(Vec<InstalledApp>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VisibleApps {
+    pub work_apps: Vec<InstalledApp>,
+    pub occasional_apps: Vec<InstalledApp>,
+    pub all_apps: Vec<InstalledApp>,
+}
 
 pub trait NavCoordinatorHost {
     fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R;
@@ -99,95 +95,93 @@ pub trait NavCoordinatorHost {
 }
 
 // Added to CoordinatorError:
-//   BlockedDuringFocus, PauseNotElapsed, NoPendingPause, InvalidPackageName
+//   BlockedDuringFocus, InvalidPackageName, NoActiveSession
 ```
 
 ---
 
 ## Lifecycle & State Reconciliation
 
-1. **`SessionCoordinator::new(store, platform)`**: Loads `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` and initializes `current_route = ViewRoute::Home`, `pending_pause = None`, `friction_dialog_open = false`, `installed_apps = Vec::new()`.
-2. **`SessionCoordinator::restore_on_launch(&mut self, now_secs: u64)`**: Loads `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` **before** `self.store.load_active()?` (avoiding the early-return on `Idle`). On `Resumed` or `CompletedJustNow`, resets `current_route = ViewRoute::Home`, `pending_pause = None`, and `friction_dialog_open = false`.
-3. **Session Transitions (`start_session`, `tick` -> `Completed`, `abandon`, `dismiss_completion`)**: Reset `self.current_route = ViewRoute::Home`, `self.pending_pause = None`, and `self.friction_dialog_open = false`.
+1. **`SessionCoordinator::new(store, platform)`**: Must load `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` and initialize `current_route = ViewRoute::Home`, `friction_dialog_open = false`, `occasional_drawer_open = false`, and `installed_apps = Vec::new()`.
+2. **`SessionCoordinator::restore_on_launch(&mut self, now_secs: u64)`**: Must reload `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` **before** `self.store.load_active()?` (avoiding the early-return on `Idle`). On `Resumed` or `CompletedJustNow`, must reset `current_route = ViewRoute::Home`, `friction_dialog_open = false`, and `occasional_drawer_open = false`.
+3. **Session Transitions (`start_session`, `tick` -> `Completed`, `abandon`, `dismiss_completion`)**: Must reset `self.current_route = ViewRoute::Home`, `self.friction_dialog_open = false`, and `self.occasional_drawer_open = false`.
 4. **Top-Level Render Priority (`App()` in `lib.rs`)**:
-   - If `completed_session().is_some()` -> render `CompletionView`.
+   - If `completed_session().is_some()` -> must render `CompletionView`.
    - Else match `current_route()`:
-     - `ViewRoute::Home` -> `ActiveSessionView` if `active_session().is_some()` else `PresetPickerView`.
-     - `ViewRoute::AllApps` -> `AllAppsView`.
-     - `ViewRoute::ManageApps` -> `ManageAppsView`.
-     - `ViewRoute::DeliberatePause` -> `DeliberatePauseView`.
-     - `ViewRoute::History` -> `HistoryView`.
+     - `ViewRoute::Home` -> must render `ActiveSessionView` (receiving `work_apps`, `occasional_apps`, `show_occasional`, and `show_friction_dialog`) when `active_session().is_some()`, else `PresetPickerView` (displaying only focus presets, `Manage Apps`, and `View History`).
+     - `ViewRoute::AllApps` -> must render `AllAppsView` only when `active_session().is_some()`; when `active_session().is_none()`, must render `PresetPickerView`.
+     - `ViewRoute::ManageApps` -> must render `ManageAppsView` (cycling `Normal -> Work -> Occasional -> Distracting -> Normal`).
+     - `ViewRoute::History` -> must render `HistoryView`.
 
 ---
 
 ## Accessor & Navigation Contracts
 
 - `pub fn current_route(&self) -> ViewRoute`
-- `pub fn pending_pause(&self) -> Option<&PendingDeliberatePause>`
-- `pub fn pause_remaining_secs(&self, now: std::time::Instant) -> Option<u32>` (returns `None` if `!self.platform.is_foreground()` or `pending.foreground_epoch != self.platform.foreground_epoch()`, otherwise `Some(5u64.saturating_sub(now.saturating_duration_since(started_at).as_secs()) as u32)`)
 - `pub fn installed_apps(&self) -> &[InstalledApp]`
 - `pub fn app_policy(&self, package_name: &str) -> AppPolicy`
 - `pub fn launcher_config(&self) -> &LauncherConfig`
 - `pub fn friction_dialog_open(&self) -> bool`
 - `pub fn set_friction_dialog_open(&mut self, open: bool)`
-- `pub fn poll_nav_event(&self) -> Option<LauncherNavEvent>`: delegates to `PlatformServices::poll_nav_event()`, which atomically returns `None` when `!is_foreground()` and pops FIFO otherwise.
-- `pub fn requeue_nav_event(&self, event: LauncherNavEvent)`: delegates to `PlatformServices::requeue_nav_event(event)` (`push_front`).
-- `pub fn should_apply_nav_event(&self, event: LauncherNavEvent) -> bool`
+- `pub fn occasional_drawer_open(&self) -> bool`
+- `pub fn set_occasional_drawer_open(&mut self, open: bool)`
+- `pub fn poll_nav_event(&self) -> Option<LauncherNavEvent>`: must delegate to `PlatformServices::poll_nav_event()`, which atomically returns `None` when `!is_foreground()` and pops FIFO otherwise.
+- `pub fn requeue_nav_event(&self, event: LauncherNavEvent)`: must delegate to `PlatformServices::requeue_nav_event(event)` (`push_front`).
+- `pub fn should_apply_nav_event(&self, event: LauncherNavEvent) -> bool`:
+  - `Home`: must return `true` when `current_route != ViewRoute::Home || friction_dialog_open || occasional_drawer_open`.
+  - `Back`: must return `true` when `friction_dialog_open || completed_session.is_some() || current_route != ViewRoute::Home || occasional_drawer_open`.
+  - `Pause`: must return `true` when `occasional_drawer_open` is `true`.
+  - `Resume`: must return `false` (handled via coalesced post-drain wakeup in `OC-L9`).
 - `pub fn should_tick(&self, now_secs: u64) -> bool`
 - `pub fn navigate_to(&mut self, route: ViewRoute) -> Result<(), CoordinatorError>`:
-  - Returns `Err(CoordinatorError::BlockedDuringFocus)` if `route == ViewRoute::ManageApps && self.active_session.is_some()`.
-  - Clears `self.pending_pause = None` when navigating away from `ViewRoute::DeliberatePause`.
+  - Must return `Err(CoordinatorError::BlockedDuringFocus)` if `route == ViewRoute::ManageApps && self.active_session.is_some()`.
+  - Must return `Err(CoordinatorError::NoActiveSession)` if `route == ViewRoute::AllApps && self.active_session.is_none()`.
+  - Must set `self.occasional_drawer_open = false` whenever `route != ViewRoute::Home`.
 
 ---
 
-## Operation Contracts (`OC-L1`–`OC-L9`)
+## Operation Contracts (`OC-L1`–`OC-L4`, `OC-L6`–`OC-L9`)
 
 ### OC-L1: `SessionCoordinator::query_sorted_installed_apps(&self) -> Result<SortedInstalledApps, CoordinatorError>` & `apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps)`
-- `query_sorted_installed_apps(&self)` calls `self.platform.list_installed_apps()` without mutating `self`, returning `Ok(SortedInstalledApps(unscreen_core::sort_installed_apps(raw_apps)))` (or `Err(CoordinatorError::Platform(e))`, preserving previous `self.installed_apps`).
-- `apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps)` updates `self.installed_apps` from the validated `SortedInstalledApps` newtype.
+- `query_sorted_installed_apps(&self)` must call `self.platform.list_installed_apps()` without mutating `self`, returning `Ok(SortedInstalledApps(unscreen_core::sort_installed_apps(raw_apps)))` (or `Err(CoordinatorError::Platform(e))`, preserving previous `self.installed_apps`).
+- `apply_sorted_installed_apps(&mut self, sorted_apps: SortedInstalledApps)` must update `self.installed_apps` from the validated `SortedInstalledApps` newtype.
+- Example: Given unsorted platform apps including `"com.unscreen"`, calling `query_sorted_installed_apps()` followed by `apply_sorted_installed_apps()` stores an alphabetically sorted slice with `"com.unscreen"` omitted; a platform failure leaves `installed_apps()` unchanged.
 
-### OC-L2: `SessionCoordinator::visible_apps(&self) -> (Vec<InstalledApp>, Vec<InstalledApp>)`
-- Returns `(pinned_apps, all_apps)` from `self.installed_apps` and `self.launcher_config`, preserving `self.installed_apps` order.
-- `pinned_apps` includes apps where `self.launcher_config.policy_for(&app.package_name) == AppPolicy::Pinned`.
-- `all_apps` includes all `self.installed_apps` when `self.active_session.is_none()`, and all non-`AppPolicy::Distracting` apps when `self.active_session.is_some()`.
-- If `self.active_session.is_some()`, all `AppPolicy::Distracting` apps are excluded from both `pinned_apps` and `all_apps`.
+### OC-L2: `SessionCoordinator::visible_apps(&self) -> VisibleApps`
+- When `self.active_session.is_none()`, must return `VisibleApps::default()` (empty `work_apps`, `occasional_apps`, and `all_apps`), enforcing [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) `D1`.
+- When `self.active_session.is_some()`, must partition `self.installed_apps` into `VisibleApps { work_apps, occasional_apps, all_apps }`, preserving `self.installed_apps` alphabetical order, and must exclude every app whose policy is `AppPolicy::Distracting` from `work_apps`, `occasional_apps`, and `all_apps`.
+- During an active focus session, must place `AppPolicy::Work` apps into `work_apps` and `all_apps`, `AppPolicy::Occasional` apps into `occasional_apps` and `all_apps`, and `AppPolicy::Normal` apps into `all_apps`.
+- Example: Given installed apps `Camera (Work)`, `Maps (Occasional)`, `Notes (Normal)`, and `YouTube (Distracting)`: calling `visible_apps()` while idle returns empty `work_apps`, `occasional_apps`, and `all_apps`; calling `visible_apps()` during an active focus session returns `work_apps = [Camera]`, `occasional_apps = [Maps]`, and `all_apps = [Camera, Maps, Notes]`.
 
 ### OC-L3: `SessionCoordinator::set_app_policy(&mut self, package_name: &str, policy: AppPolicy) -> Result<(), CoordinatorError>`
-- If `package_name.trim().is_empty()`: Returns `Err(CoordinatorError::InvalidPackageName)`.
-- If `self.active_session.is_some()`: Returns `Err(CoordinatorError::BlockedDuringFocus)` without modifying `self.launcher_config`.
-- Otherwise updates `self.launcher_config.set_policy(package_name, policy)` and persists atomically via `self.store.save_launcher_config(&self.launcher_config)?` (`INV-02` in [ADR-001](../decisions/adr-001-cross-platform-architecture.md)).
+- Must return `Err(CoordinatorError::InvalidPackageName)` when `package_name.trim().is_empty()`.
+- Must return `Err(CoordinatorError::BlockedDuringFocus)` without modifying `self.launcher_config` when `self.active_session.is_some()`.
+- Otherwise must update `self.launcher_config.set_policy(package_name, policy)` (removing the key if `policy == AppPolicy::Normal`) and persist atomically via `self.store.save_launcher_config(&self.launcher_config)?` (`INV-02` in [ADR-001](../decisions/adr-001-cross-platform-architecture.md)).
+- Example: Calling `set_app_policy("com.example.maps", AppPolicy::Occasional)` while idle persists `"Occasional"` to `launcher_config.json`; calling it while a session is active returns `Err(CoordinatorError::BlockedDuringFocus)` and leaves the stored file untouched.
 
-### OC-L4: `SessionCoordinator::request_app_launch(&mut self, app: InstalledApp, now: std::time::Instant) -> Result<LaunchOutcome, CoordinatorError>`
-- Look up `policy = self.launcher_config.policy_for(&app.package_name)`.
-- **Case `Distracting` & `self.active_session.is_some()`**: Returns `Err(CoordinatorError::BlockedDuringFocus)`.
-- **Case `Distracting` & `self.active_session.is_none()`**: Sets `self.pending_pause = Some(PendingDeliberatePause { app, started_at: now, foreground_epoch: self.platform.foreground_epoch() })`, sets `self.current_route = ViewRoute::DeliberatePause`, returns `Ok(LaunchOutcome::PendingPause)`.
-- **Case `Pinned` or `Normal`**: Calls `self.platform.launch_app(&app.package_name, &app.activity_name)?`, resets `self.current_route = ViewRoute::Home`, returns `Ok(LaunchOutcome::Launched)`.
-
-### OC-L5: `SessionCoordinator::confirm_deliberate_pause(&mut self, now: std::time::Instant) -> Result<(), CoordinatorError>`
-- If `self.active_session.is_some()`: Clears `self.pending_pause = None`, resets `self.current_route = ViewRoute::Home`, returns `Err(CoordinatorError::BlockedDuringFocus)`.
-- If `!self.platform.is_foreground()`: Calls `self.on_pause_lifecycle()` and returns `Err(CoordinatorError::NoPendingPause)`.
-- If `self.pending_pause` is `None`: Returns `Err(CoordinatorError::NoPendingPause)`.
-- If `pending.foreground_epoch != self.platform.foreground_epoch()`: Calls `self.on_pause_lifecycle()` and returns `Err(CoordinatorError::NoPendingPause)`.
-- If `now.saturating_duration_since(started_at) < Duration::from_secs(5)`: Returns `Err(CoordinatorError::PauseNotElapsed)`.
-- Otherwise calls `self.platform.launch_app(&app.package_name, &app.activity_name)?`, clears `self.pending_pause = None`, resets `self.current_route = ViewRoute::Home`, returns `Ok(())`.
-
-### OC-L5b: `SessionCoordinator::cancel_deliberate_pause(&mut self)`
-- Clears `self.pending_pause = None`.
-- If `self.current_route == ViewRoute::DeliberatePause`, sets `self.current_route = ViewRoute::AllApps`.
+### OC-L4: `SessionCoordinator::request_app_launch(&mut self, app: InstalledApp) -> Result<(), CoordinatorError>`
+- Must evaluate preconditions in strict precedence order:
+  1. If `self.active_session.is_none()`: must return `Err(CoordinatorError::NoActiveSession)` without invoking `self.platform.launch_app`, regardless of `app`'s policy (session-gated launching per [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) `D1`).
+  2. Look up `policy = self.launcher_config.policy_for(&app.package_name)`. If `policy == AppPolicy::Distracting`: must return `Err(CoordinatorError::BlockedDuringFocus)` without invoking `self.platform.launch_app` ([ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) `D4`).
+  3. Otherwise (`Work`, `Occasional`, or `Normal` during an active focus session): must call `self.platform.launch_app(&app.package_name, &app.activity_name)?`, set `self.current_route = ViewRoute::Home`, set `self.occasional_drawer_open = false`, and return `Ok(())`.
+- Example: Calling `request_app_launch` for `Camera (Work)` or `YouTube (Distracting)` while idle returns `Err(CoordinatorError::NoActiveSession)`; calling it during an active session for `YouTube (Distracting)` returns `Err(CoordinatorError::BlockedDuringFocus)`; calling it during an active session for `Maps (Occasional)` while `occasional_drawer_open() == true` launches `Maps`, sets `current_route()` to `ViewRoute::Home`, and sets `occasional_drawer_open()` to `false`.
 
 ### OC-L6: `SessionCoordinator::on_home_pressed(&mut self)`
-- Clears `self.pending_pause = None` and sets `self.friction_dialog_open = false`.
-- Sets `self.current_route = ViewRoute::Home` (`App()` preserves `CompletionView` if `completed_session().is_some()`, and renders `ActiveSessionView` if `active_session().is_some()`).
+- Must set `self.friction_dialog_open = false`, `self.occasional_drawer_open = false`, and `self.current_route = ViewRoute::Home` (`App()` preserves `CompletionView` if `completed_session().is_some()`, and renders `ActiveSessionView` if `active_session().is_some()`).
+- Example: Given `current_route() == ViewRoute::AllApps` and `occasional_drawer_open() == true`, invoking `on_home_pressed()` sets `current_route()` to `ViewRoute::Home` and `occasional_drawer_open()` to `false`.
 
 ### OC-L7: `SessionCoordinator::on_back_pressed(&mut self)`
-- If `self.friction_dialog_open`: Sets `self.friction_dialog_open = false` and returns.
-- If `self.completed_session.is_some()`: Calls `dismiss_completion()` and resets `self.current_route = ViewRoute::Home`.
-- If `self.current_route == ViewRoute::DeliberatePause`: Calls `cancel_deliberate_pause()` (returns to `ViewRoute::AllApps`).
-- If `self.current_route` is `AllApps`, `ManageApps`, or `History`: Sets `self.current_route = ViewRoute::Home`.
-- If `self.current_route == ViewRoute::Home`: No-op.
+- Must evaluate in strict priority order:
+  1. If `self.friction_dialog_open`: set `self.friction_dialog_open = false` and return.
+  2. Else if `self.completed_session.is_some()`: call `dismiss_completion()` and return.
+  3. Else if `self.current_route` is `AllApps`, `ManageApps`, or `History`: set `self.current_route = ViewRoute::Home` and return.
+  4. Else (`self.current_route == ViewRoute::Home`): set `self.occasional_drawer_open = false` (no-op if already `false`).
+- Example: Given `current_route() == ViewRoute::Home`, `friction_dialog_open() == false`, and `occasional_drawer_open() == true`, invoking `on_back_pressed()` sets `occasional_drawer_open()` to `false` while keeping `current_route() == ViewRoute::Home`.
 
 ### OC-L8: `SessionCoordinator::on_pause_lifecycle(&mut self)`
-- Calls `cancel_deliberate_pause()` so a 5-second pause cannot expire passively while locked or backgrounded.
+- Must set `self.occasional_drawer_open = false` so an expanded `Occasional` drawer never remains open across `onPause` / task switches.
+- Example: Given `occasional_drawer_open() == true`, invoking `on_pause_lifecycle()` sets `occasional_drawer_open()` to `false`.
 
-### OC-L9: `LauncherNavEvent::Resume` Dispatch
-- On draining one or more `LauncherNavEvent::Resume` events while foregrounded, `unscreen-app` performs a coalesced app-list refresh (`OC-L1`) only if the sorted list changed, and executes a single post-drain `tick(now_secs)` (when `should_tick(now_secs)` is `true`) after all queued navigation events are processed so any background-expired session transitions cleanly to `CompletionView`.
+### OC-L9: `LauncherNavEvent::Resume` Dispatch (`reconcile_nav_wakeup`)
+- On draining one or more `LauncherNavEvent::Resume` events while foregrounded, `reconcile_nav_wakeup` must first execute a single post-drain `tick(now_secs)` (when `is_foreground() && should_tick(now_secs)` is `true`) so any background-expired session transitions cleanly to `CompletionView`, and then perform a coalesced app-list refresh (`OC-L1`) updating `installed_apps` only if the sorted list changed (preserving [ADR-005](../decisions/adr-005-vendored-dioxus-lifecycle-recovery.md) post-tick ordering).
+- Example: Given an active session whose target end time elapsed in the background and two queued `LauncherNavEvent::Resume` events, `reconcile_nav_wakeup` drains both events, transitions the session to `completed_session().is_some()` via one `tick(now_secs)`, and queries installed apps once.
