@@ -12,6 +12,7 @@ verified: { by: "human:sirius", at: "2026-12-01T04:16:00+08:00" }
 # Unscreen Per-Session Wake-Up Alarm — BDD Requirements
 
 Confirmed Intent: [Wake-Up Alarm Intent](../intent/wakeup-alarm.md)  
+Architecture Blueprint: [Wake-Up Alarm Architecture](../architecture/wakeup-alarm.md)  
 Baseline Focus Requirements: [Unscreen Focus App Requirements](unscreen.md)
 
 ## Terms
