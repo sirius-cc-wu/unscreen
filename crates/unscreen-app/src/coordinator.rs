@@ -1,14 +1,11 @@
 //! Application session coordinator wiring domain models, persistence, and platform services.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use unscreen_core::{
     aggregate_daily_totals, sort_installed_apps, AppPolicy, DailySummary, DurationPreset,
     FocusSession, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent, PlatformError,
     PlatformServices, SessionLog, SessionRestoreResult, SessionTickResult, StorageError,
 };
-
-const DELIBERATE_PAUSE_DURATION: Duration = Duration::from_secs(5);
 
 /// Navigation routes for the minimalist launcher and focus views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,16 +14,7 @@ pub enum ViewRoute {
     Home,
     AllApps,
     ManageApps,
-    DeliberatePause,
     History,
-}
-
-/// Active 5-second deliberate pause state before launching a distracting app.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingDeliberatePause {
-    pub app: InstalledApp,
-    pub started_at: Instant,
-    pub foreground_epoch: u64,
 }
 
 /// Validated newtype guaranteeing applications are sorted case-insensitively by label.
@@ -48,13 +36,6 @@ pub struct VisibleApps {
     pub all_apps: Vec<InstalledApp>,
 }
 
-/// Result of requesting an application launch from the launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchOutcome {
-    Launched,
-    PendingPause,
-}
-
 /// Errors encountered by the session coordinator.
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinatorError {
@@ -66,10 +47,8 @@ pub enum CoordinatorError {
     AlreadyActive,
     #[error("Operation is blocked during an active focus session")]
     BlockedDuringFocus,
-    #[error("Deliberate pause duration has not elapsed")]
-    PauseNotElapsed,
-    #[error("No pending deliberate pause")]
-    NoPendingPause,
+    #[error("Operation requires an active focus session")]
+    NoActiveSession,
     #[error("Invalid package name")]
     InvalidPackageName,
 }
@@ -84,7 +63,6 @@ pub struct SessionCoordinator {
     installed_apps: Vec<InstalledApp>,
     launcher_config: LauncherConfig,
     current_route: ViewRoute,
-    pending_pause: Option<PendingDeliberatePause>,
     friction_dialog_open: bool,
     occasional_drawer_open: bool,
 }
@@ -101,7 +79,6 @@ impl SessionCoordinator {
             installed_apps: Vec::new(),
             launcher_config,
             current_route: ViewRoute::Home,
-            pending_pause: None,
             friction_dialog_open: false,
             occasional_drawer_open: false,
         }
@@ -109,7 +86,6 @@ impl SessionCoordinator {
 
     fn reset_navigation_state(&mut self) {
         self.current_route = ViewRoute::Home;
-        self.pending_pause = None;
         self.friction_dialog_open = false;
         self.occasional_drawer_open = false;
     }
@@ -301,27 +277,6 @@ impl SessionCoordinator {
         self.current_route
     }
 
-    /// Returns the pending 5-second deliberate pause state, if any.
-    pub fn pending_pause(&self) -> Option<&PendingDeliberatePause> {
-        self.pending_pause.as_ref()
-    }
-
-    /// Returns remaining whole seconds on the active deliberate pause, if any.
-    pub fn pause_remaining_secs(&self, now: Instant) -> Option<u32> {
-        let pending = self.pending_pause.as_ref()?;
-        if !self.platform.is_foreground()
-            || pending.foreground_epoch != self.platform.foreground_epoch()
-        {
-            return None;
-        }
-        Some(
-            DELIBERATE_PAUSE_DURATION
-                .as_secs()
-                .saturating_sub(now.saturating_duration_since(pending.started_at).as_secs())
-                as u32,
-        )
-    }
-
     /// Returns the sorted list of installed launchable apps.
     pub fn installed_apps(&self) -> &[InstalledApp] {
         &self.installed_apps
@@ -372,7 +327,6 @@ impl SessionCoordinator {
         match event {
             LauncherNavEvent::Home => {
                 self.current_route != ViewRoute::Home
-                    || self.pending_pause.is_some()
                     || self.friction_dialog_open
                     || self.occasional_drawer_open
             }
@@ -382,11 +336,7 @@ impl SessionCoordinator {
                     || self.current_route != ViewRoute::Home
                     || self.occasional_drawer_open
             }
-            LauncherNavEvent::Pause => {
-                self.pending_pause.is_some()
-                    || self.current_route == ViewRoute::DeliberatePause
-                    || self.occasional_drawer_open
-            }
+            LauncherNavEvent::Pause => self.occasional_drawer_open,
             LauncherNavEvent::Resume => false,
         }
     }
@@ -408,13 +358,13 @@ impl SessionCoordinator {
         }
     }
 
-    /// Navigates to `route`, rejecting `ManageApps` while a focus session is active.
+    /// Navigates to `route`, rejecting `ManageApps` during focus and `AllApps` while idle.
     pub fn navigate_to(&mut self, route: ViewRoute) -> Result<(), CoordinatorError> {
         if route == ViewRoute::ManageApps && self.active_session.is_some() {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
-        if route != ViewRoute::DeliberatePause {
-            self.pending_pause = None;
+        if route == ViewRoute::AllApps && self.active_session.is_none() {
+            return Err(CoordinatorError::NoActiveSession);
         }
         if route != ViewRoute::Home {
             self.occasional_drawer_open = false;
@@ -435,14 +385,17 @@ impl SessionCoordinator {
     }
 
     /// OC-L2: Returns installed apps partitioned into `work_apps`, `occasional_apps`, and `all_apps`,
-    /// filtered by active-session distraction rules.
+    /// returning empty lists while idle and filtering out `Distracting` apps during focus.
     pub fn visible_apps(&self) -> VisibleApps {
-        let focusing = self.active_session.is_some();
+        if self.active_session.is_none() {
+            return VisibleApps::default();
+        }
+
         let mut visible = VisibleApps::default();
 
         for app in &self.installed_apps {
             let policy = self.launcher_config.policy_for(&app.package_name);
-            if focusing && policy == AppPolicy::Distracting {
+            if policy == AppPolicy::Distracting {
                 continue;
             }
             match policy {
@@ -476,76 +429,20 @@ impl SessionCoordinator {
         Ok(())
     }
 
-    /// OC-L4: Requests launching `app`, enforcing immediate launch vs. 5s deliberate pause vs. focus block.
-    pub fn request_app_launch(
-        &mut self,
-        app: InstalledApp,
-        now: Instant,
-    ) -> Result<LaunchOutcome, CoordinatorError> {
-        let policy = self.launcher_config.policy_for(&app.package_name);
-        match policy {
-            AppPolicy::Distracting if self.active_session.is_some() => {
-                Err(CoordinatorError::BlockedDuringFocus)
-            }
-            AppPolicy::Distracting => {
-                self.pending_pause = Some(PendingDeliberatePause {
-                    app,
-                    started_at: now,
-                    foreground_epoch: self.platform.foreground_epoch(),
-                });
-                self.current_route = ViewRoute::DeliberatePause;
-                Ok(LaunchOutcome::PendingPause)
-            }
-            AppPolicy::Work | AppPolicy::Occasional | AppPolicy::Normal => {
-                self.platform
-                    .launch_app(&app.package_name, &app.activity_name)?;
-                self.current_route = ViewRoute::Home;
-                self.occasional_drawer_open = false;
-                Ok(LaunchOutcome::Launched)
-            }
+    /// OC-L4: Requests launching `app`, enforcing active-session gating and `Distracting` block.
+    pub fn request_app_launch(&mut self, app: InstalledApp) -> Result<(), CoordinatorError> {
+        if self.active_session.is_none() {
+            return Err(CoordinatorError::NoActiveSession);
         }
-    }
-
-    /// OC-L5: Confirms and launches the app after the 5-second deliberate pause has elapsed.
-    pub fn confirm_deliberate_pause(&mut self, now: Instant) -> Result<(), CoordinatorError> {
-        if self.active_session.is_some() {
-            self.pending_pause = None;
-            self.current_route = ViewRoute::Home;
+        if self.launcher_config.policy_for(&app.package_name) == AppPolicy::Distracting {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
 
-        if !self.platform.is_foreground() {
-            self.on_pause_lifecycle();
-            return Err(CoordinatorError::NoPendingPause);
-        }
-
-        let pending = self
-            .pending_pause
-            .as_ref()
-            .ok_or(CoordinatorError::NoPendingPause)?;
-
-        if pending.foreground_epoch != self.platform.foreground_epoch() {
-            self.on_pause_lifecycle();
-            return Err(CoordinatorError::NoPendingPause);
-        }
-
-        if now.saturating_duration_since(pending.started_at) < DELIBERATE_PAUSE_DURATION {
-            return Err(CoordinatorError::PauseNotElapsed);
-        }
-
         self.platform
-            .launch_app(&pending.app.package_name, &pending.app.activity_name)?;
-        self.pending_pause = None;
+            .launch_app(&app.package_name, &app.activity_name)?;
         self.current_route = ViewRoute::Home;
+        self.occasional_drawer_open = false;
         Ok(())
-    }
-
-    /// OC-L5b: Cancels an active deliberate pause and returns to `AllApps` if currently on `DeliberatePause`.
-    pub fn cancel_deliberate_pause(&mut self) {
-        self.pending_pause = None;
-        if self.current_route == ViewRoute::DeliberatePause {
-            self.current_route = ViewRoute::AllApps;
-        }
     }
 
     /// OC-L6: Handles Android Home press by cancelling transient state and returning to `Home`.
@@ -564,7 +461,6 @@ impl SessionCoordinator {
             return;
         }
         match self.current_route {
-            ViewRoute::DeliberatePause => self.cancel_deliberate_pause(),
             ViewRoute::AllApps | ViewRoute::ManageApps | ViewRoute::History => {
                 self.current_route = ViewRoute::Home;
             }
@@ -574,11 +470,9 @@ impl SessionCoordinator {
         }
     }
 
-    /// OC-L8: Handles activity `onPause` by aborting any in-progress deliberate pause
-    /// and collapsing the Occasional apps drawer.
+    /// OC-L8: Handles activity `onPause` by collapsing the Occasional apps drawer.
     pub fn on_pause_lifecycle(&mut self) {
         self.occasional_drawer_open = false;
-        self.cancel_deliberate_pause();
     }
 }
 

@@ -18,5 +18,8 @@ pub use models::{
     sort_installed_apps, AppPolicy, DailySummary, DurationPreset, FocusSession, InstalledApp,
     LauncherConfig, SessionId, SessionLog, SessionRestoreResult, SessionState, SessionTickResult,
 };
-pub use ports::{LauncherNavEvent, MockPlatformServices, PlatformError, PlatformServices};
+pub use ports::{
+    enqueue_nav_event, requeue_nav_event, LauncherNavEvent, MockPlatformServices, PlatformError,
+    PlatformServices, MAX_NAV_EVENTS,
+};
 pub use storage::{JsonStore, StorageError};
