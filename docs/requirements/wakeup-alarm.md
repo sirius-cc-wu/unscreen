@@ -2,10 +2,11 @@
 type: "Requirements"
 title: "Unscreen Per-Session Wake-Up Alarm Requirements"
 description: "Prescriptive behavioral rules (W1-W9) and acceptance scenarios for Unscreen's per-session wake-up alarm toggle, continuous alarm-channel alerting, lock-screen dismissal, and 7h sleep preset."
-status: "draft"
+status: "accepted"
 date: "2026-12-01"
 tags: [requirements, bdd, wakeup-alarm, android, focus]
 generated: { by: "agent/thinker", at: "2026-12-01T03:38:00+08:00" }
+verified: { by: "human:sirius", at: "2026-12-01T04:16:00+08:00" }
 ---
 
 # Unscreen Per-Session Wake-Up Alarm — BDD Requirements
