@@ -1,7 +1,7 @@
 ---
 type: "Requirements"
 title: "Unscreen Per-Session Wake-Up Alarm Requirements"
-description: "Prescriptive behavioral rules (W1-W8) and acceptance scenarios for Unscreen's per-session wake-up alarm toggle, continuous alarm-channel alerting, and lock-screen dismissal."
+description: "Prescriptive behavioral rules (W1-W9) and acceptance scenarios for Unscreen's per-session wake-up alarm toggle, continuous alarm-channel alerting, lock-screen dismissal, and 7h sleep preset."
 status: "draft"
 date: "2026-12-01"
 tags: [requirements, bdd, wakeup-alarm, android, focus]
@@ -36,7 +36,7 @@ Baseline Focus Requirements: [Unscreen Focus App Requirements](unscreen.md)
                                             atomic rollback on error)           lock-screen wake)            Abandon cancels alarm)         no duplicate alerting)
 ```
 
-- **Step 1 — Start Session (Default Off)**: User taps any preset (`10m`–`120m`) on `PresetPickerView`. No wake-up toggle is shown on `PresetPickerView`, and the session begins with `wake_up_alarm = false`.
+- **Step 1 — Start Session (Default Off)**: User taps any preset (`10m`–`120m`, `7h`) on `PresetPickerView`. No wake-up toggle is shown on `PresetPickerView`, and the session begins with `wake_up_alarm = false`.
 - **Step 2 — Toggle Wake-Up During Focus**: On `ActiveSessionView`, user taps `Wake-Up: Off` near the countdown to switch to `Wake-Up: On` (or taps again to switch back to `Wake-Up: Off`) at any time while remaining time is greater than zero. The OS exact alarm and `active_session.json` are updated atomically.
 - **Step 3 — Countdown Reaches Zero**:
   - When `wake_up_alarm = false`: triggers `Gentle Completion` only.
@@ -100,6 +100,14 @@ Background wake-up alarm components (receiver/service) must remain sensory-only 
 `AndroidManifest.xml` must remain strictly air-gapped with zero network permissions (`INTERNET`, `ACCESS_NETWORK_STATE`, or `ACCESS_WIFI_STATE`), and Unscreen must not introduce snooze controls, in-app ringtone/volume pickers, or cross-session wake-up persistence.
 
 - Example: Inspecting `AndroidManifest.xml` after adding wake-up alarm permissions/components shows zero `INTERNET`, `ACCESS_NETWORK_STATE`, or `ACCESS_WIFI_STATE` permissions, and neither `ActiveSessionView`, `PresetPickerView`, nor the `Alarm Dismissal Surface` exposes snooze or ringtone/volume picker controls.
+
+### W9. 7-Hour Sleep Preset & Multi-Hour Countdown Formatting
+
+`DurationPreset` must include a `7h` preset (`25,200` seconds / `420` minutes) appended in ascending order after `120m`, providing eight standardized presets (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`, `7h`) rendered in a balanced 2×4 grid on `PresetPickerView`. On `ActiveSessionView`, countdowns with `remaining_secs >= 3600` must render in `H:MM:SS` format (e.g., `7:00:00`, `6:59:59`, `1:00:00`), and countdowns with `remaining_secs < 3600` must render in `MM:SS` format (`59:59` down to `00:00`). On `FrictionDialog`, remaining time with `remaining_secs >= 3600` must display hours alongside minutes and seconds (`{h}h {m:02}m {s:02}s`, e.g., `6h 45m 00s`), while `remaining_secs < 3600` must preserve `{m}m {s:02}s`.
+
+- Example 1 (`7h` start): Given `PresetPickerView` renders all 8 presets in a 2×4 grid, when the user taps `7h` at `start_epoch_secs = 1_000_000`, `FocusSession` initializes with `target_end_epoch_secs = 1_025_200` (`25,200` seconds) and `ActiveSessionView` renders `Target: 7h` and `7:00:00`.
+- Example 2 (Hour boundary transition): Given an active `7h` session counting down, at `remaining_secs = 3600` `ActiveSessionView` renders `1:00:00`; at `remaining_secs = 3599` it transitions to `59:59`.
+- Example 3 (Multi-hour `FrictionDialog`): Given an active `7h` session with `24,300` seconds remaining (`6` hours, `45` minutes, `0` seconds), opening `FrictionDialog` displays `6h 45m 00s remaining`.
 
 ---
 
@@ -189,4 +197,17 @@ Feature: Per-Session Wake-Up Alarm
       Given the updated AndroidManifest.xml and UI views
       Then AndroidManifest.xml declares zero INTERNET, ACCESS_NETWORK_STATE, or ACCESS_WIFI_STATE permissions
       And no snooze, ringtone picker, volume picker, or cross-session wake-up preference exists
+
+  Rule: W9 — 7-hour sleep preset and multi-hour countdown formatting
+    Scenario: Starting a 7-hour sleep session displays H:MM:SS and transitions cleanly under 1 hour
+      Given PresetPickerView displays the 8 presets ("10m", "20m", "30m", "45m", "60m", "90m", "120m", "7h") in a 2x4 grid
+      When I tap "7h"
+      Then a 25200-second session starts and ActiveSessionView displays "Target: 7h" and "7:00:00"
+      When remaining time crosses from 3600 seconds to 3599 seconds
+      Then ActiveSessionView transitions from "1:00:00" to "59:59"
+
+    Scenario: Abandon confirmation dialog includes hours when >= 3600 seconds remain
+      Given an active "7h" session with 24300 seconds remaining
+      When I tap "Quit"
+      Then FrictionDialog displays "6h 45m 00s remaining"
 ```

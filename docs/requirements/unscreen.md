@@ -29,7 +29,7 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
 
 - **Actor / Persona**: Deep worker / student who uses their phone as a distraction-free timer on their desk while working.
 - **Core Journeys**:
-  - **Journey 1: Start Session**: The user opens Unscreen, taps a single preset chip (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`), locks the phone, and sets it face down.
+  - **Journey 1: Start Session**: The user opens Unscreen, taps a single preset chip (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`, `7h`), locks the phone, and sets it face down.
   - **Journey 2: Impulse Interruption (Gentle Friction)**: The user compulsively unlocks their phone midway through a session. Unscreen presents an uncluttered countdown screen. If the user presses the Back gesture/button or taps Quit, a calm prompt intervenes: *"Abandon focus session? (X min remaining)"*.
   - **Journey 3: Session Completion During Sleep**: The timer completes while the phone is sleeping. An exact OS alarm wakes the device and triggers a gentle haptic vibration, audio chime, and notification. When the user picks up and unlocks the phone, Unscreen opens to the peaceful `CompletionView` celebrating the completed session.
   - **Journey 4: Review History**: The user opens the history view to inspect completed and abandoned focus sessions grouped by day.
@@ -39,7 +39,7 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
 ## 3. BDD Discovery: Example Mapping
 
 ### Rule 1: Preset Duration Selection & Initiation
-* **Rule Description**: Focus sessions must be configurable only via standardized duration presets (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`) to eliminate decision fatigue. Starting a session transitions the system into the `Active` state immediately.
+* **Rule Description**: Focus sessions must be configurable only via standardized duration presets (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`, `7h`) to eliminate decision fatigue. Starting a session transitions the system into the `Active` state immediately.
 * **Example 1.1 (Standard start)**:
   - **Given** Unscreen is in the `Idle` state on the launch screen
   - **When** the user taps the `45m` preset chip
