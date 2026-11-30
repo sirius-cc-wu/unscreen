@@ -1,16 +1,17 @@
 ---
 type: "Requirements"
 title: "Unscreen Minimalist Launcher Requirements"
+description: "Prescriptive behavioral rules (L1-L4, L6-L11) and acceptance scenarios for Unscreen's session-gated minimalist text-only Android Home launcher."
 status: "accepted"
-generated:
-  by: "thinker"
-  at: "2026-12-01T01:45:00+08:00"
+date: "2026-12-01"
+tags: [requirements, bdd, launcher, android, focus]
+generated: { by: "agent/thinker", at: "2026-12-01T02:40:00+08:00" }
+verified: { by: "human:sirius", at: "2026-12-01T02:40:00+08:00" }
 ---
 
 # Unscreen Minimalist Launcher — BDD Requirements
 
-Governing Intent: [docs/intent/launcher.md](../intent/launcher.md)  
-Governing Decisions: [ADR-001](../decisions/adr-001-cross-platform-architecture.md), [ADR-002](../decisions/adr-002-canonical-dioxus-mobile-architecture.md), [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md), [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md)  
+Architecture Blueprint: [Launcher Subsystem Architecture](../architecture/launcher.md)  
 Conformance Record: [Launcher Conformance Record](../verification/conformance-launcher.md)
 
 ## Terms
@@ -64,15 +65,16 @@ Pressing Android `Home` (`onNewIntent`) must close `FrictionDialog`, collapse th
 
 ### L8. Air-Gapped Privacy & Atomic Local Persistence
 
-Non-`Normal` app policies (`Work`, `Occasional`, `Distracting`) must be persisted locally in `launcher_config.json` via `JsonStore` atomic writes (`INV-02` in [ADR-001](../decisions/adr-001-cross-platform-architecture.md)), and `Normal` entries must be omitted from the persisted map. `AndroidManifest.xml` must not declare any network permissions (`INV-03`).
+Non-`Normal` app policies (`Work`, `Occasional`, `Distracting`) must be persisted locally in `launcher_config.json` via `JsonStore` atomic temp-file/sync/rename writes, and `Normal` entries must be omitted from the persisted map. `AndroidManifest.xml` must not declare any network permissions (`INTERNET`, `ACCESS_NETWORK_STATE`, or `ACCESS_WIFI_STATE`).
 
 - Example: Given `"YouTube"` is set to `Distracting` and then cycled back to `Normal`, after persistence `"YouTube"` is absent from `launcher_config.json` on disk, and inspecting `AndroidManifest.xml` shows zero `INTERNET`, `ACCESS_NETWORK_STATE`, or `ACCESS_WIFI_STATE` permissions.
 
 ### L9. Active Session `Work` List & Collapsible `Occasional` Drawer
 
-While a focus session is active, `ActiveSessionView` must display `Work` apps always expanded below the countdown for 1-tap launch, display `Occasional` apps behind a collapsible `Occasional (<N>)` drawer that starts collapsed, and display `All Apps` for non-`Distracting` apps. The `Occasional Drawer` must auto-collapse upon launching any app, pressing `Home`, pressing `Back` on `Home`, activity `onPause`, navigating away from `Home`, or any session lifecycle transition.
+While a focus session is active, `ActiveSessionView` must display `Work` apps always expanded below the countdown for 1-tap launch, display `Occasional` apps behind a collapsible `Occasional (<N>)` drawer that starts collapsed, and display `All Apps` for non-`Distracting` apps. When `work_apps` is empty, `ActiveSessionView` must omit the `Work` section; when `occasional_apps` is empty, `ActiveSessionView` must omit the `Occasional (<N>)` drawer. The `Occasional Drawer` must auto-collapse upon launching any app, pressing `Home`, pressing `Back` on `Home`, activity `onPause`, navigating away from `Home`, or any session lifecycle transition.
 
-- Example: Given a 30-minute focus session is active with `"Camera"` as `Work` and `"Maps"` as `Occasional`, `ActiveSessionView` shows `"WORK"` with `"Camera"` visible and `"OCCASIONAL (1)"` collapsed with `"Maps"` hidden; tapping `"OCCASIONAL (1)"` expands `"Maps"`, and tapping `"Maps"` launches `"Maps"` and collapses the drawer back to collapsed state.
+- Example 1: Given a 30-minute focus session is active with `"Camera"` as `Work` and `"Maps"` as `Occasional`, `ActiveSessionView` shows `"WORK"` with `"Camera"` visible and `"OCCASIONAL (1)"` collapsed with `"Maps"` hidden; tapping `"OCCASIONAL (1)"` expands `"Maps"`, and tapping `"Maps"` launches `"Maps"` and collapses the drawer back to collapsed state.
+- Example 2: Given a fresh install where all apps default to `Normal` (`work_apps` and `occasional_apps` are both empty), `ActiveSessionView` renders the countdown, `"All Apps"`, and `"Quit"`, and neither `"Work"` nor `"Occasional (0)"` is rendered.
 
 ### L10. Policy Lock During Active Focus
 
@@ -113,6 +115,13 @@ Feature: Session-Gated Minimalist Text-Only Launcher
     When a request is made to navigate to "All Apps" or launch "Camera" or "YouTube"
     Then each request fails with NoActiveSession
     And the platform launcher is never invoked
+
+  Scenario: Active focus session on a fresh install omits empty Work and Occasional sections
+    Given a 30-minute focus session is active
+    And all installed apps have policy "Normal"
+    When I view ActiveSessionView
+    Then I see the live countdown, "All Apps", and "Quit"
+    And I do not see "Work" or "Occasional"
 
   Scenario: Active focus session shows Work apps expanded and Occasional apps collapsed
     Given a 30-minute focus session is active

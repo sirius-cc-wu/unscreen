@@ -1,20 +1,22 @@
 ---
 type: "Verification"
 title: "Launcher Conformance Record (v0.4.1)"
+description: "Baseline v0.4.1 (4577ede) conformance matrix for launcher requirements (L1-L4, L6-L11), native architecture rules (A1-A5), and coordinator contracts, plus tracked follow-up gaps."
 status: "accepted"
-generated:
-  by: "thinker"
-  at: "2026-12-01T01:45:00+08:00"
+date: "2026-12-01"
+tags: [verification, conformance, launcher]
+generated: { by: "agent/thinker", at: "2026-12-01T02:47:00+08:00" }
+verified: { by: "process:gate1-goldfish", at: "2026-12-01T02:47:00+08:00" }
 ---
 
 # Launcher Conformance Record (v0.4.1)
 
 **Baseline:** `4577ede` (`v0.4.1`, incorporating PR #1 `26234e0` and PR #2 `edbe608`)  
-**Specifications:** [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md), [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md), [Launcher Requirements](../requirements/launcher.md), [Launcher System Contracts](../contracts/launcher.md)
+**Specifications:** [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md), [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md), [Launcher Requirements](../requirements/launcher.md), [Launcher Architecture](../architecture/launcher.md)
 
 ---
 
-## Rule & Contract Conformance
+## Rule, Architecture & Contract Conformance
 
 | ID | Status | Evidence | Gap | Follow-up owner |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,6 +30,11 @@ generated:
 | `L9` | Conforms | `crates/unscreen-app/src/views/active_view.rs:35-123`; `crates/unscreen-app/src/coordinator.rs:110-115, 351-358, 419-421, 503, 572, 580` | — | — |
 | `L10` | Conforms | `crates/unscreen-app/src/coordinator.rs:413-415, 468-470` | — | — |
 | `L11` | Partial | `crates/unscreen-app/src/lib.rs:60-104, 225-233`; `crates/unscreen-app/src/coordinator.rs:439-457, 480-507` | UI exposes no app launch path while idle, but `SessionCoordinator::visible_apps()` still populates non-empty fields while idle and `SessionCoordinator::request_app_launch` still launches `Work`/`Occasional`/`Normal` apps while idle instead of returning `Err(CoordinatorError::NoActiveSession)` | Builder (`GAP-2`) |
+| `A1` | Partial | `crates/unscreen-core/Cargo.toml:7-10`; `crates/unscreen-core/src/ports.rs:37-89` | Core dependencies and port boundaries conform, but `PlatformServices::foreground_epoch` (`ports.rs:63, 101, 119, 141, 214-216`) and `android::FOREGROUND_EPOCH` (`android.rs:34, 91, 500-502`) remain present after retirement | Builder (`GAP-1`) |
+| `A2` | Conforms | `crates/unscreen-app/src/platform/android.rs:531-658`; `crates/unscreen-app/src/platform/desktop.rs:53-91`; `crates/unscreen-app/src/coordinator.rs:427-430` | — | — |
+| `A3` | Partial | `android/app/src/main/kotlin/com/unscreen/MainActivity.kt:50-73`; `crates/unscreen-app/src/platform/android.rs:25-67, 82-123, 504-509, 737-743` | JNI callbacks and `poll_nav_event` conform, but `AndroidPlatformServices::requeue_nav_event` (`android.rs:504-509`) performs unbounded `push_front` without enforcing the 64-entry `MAX_NAV_EVENTS` cap | Builder (`GAP-4`) |
+| `A4` | Conforms | `android/app/src/main/AndroidManifest.xml:1-20, 36-41` | — | — |
+| `A5` | Conforms | `crates/unscreen-app/src/coordinator.rs:654-669` | — | — |
 | `Core Types` | Partial | `crates/unscreen-core/src/models.rs:202-253`; `crates/unscreen-core/src/ports.rs:10-34`; `crates/unscreen-app/src/coordinator.rs:15-75` | `ViewRoute::DeliberatePause`, `PendingDeliberatePause`, `LaunchOutcome`, and `CoordinatorError::{PauseNotElapsed, NoPendingPause}` remain present, while `CoordinatorError::NoActiveSession` is not yet defined | Builder (`GAP-1`, `GAP-2`) |
 | `Lifecycle & Render` | Partial | `crates/unscreen-app/src/coordinator.rs:94-297`; `crates/unscreen-app/src/lib.rs:123-299` | `App()` routes `AllApps` through `render_all_apps_if_active` and `new`/`restore_on_launch`/transitions reset `occasional_drawer_open`, but `lib.rs:259-287` retains the `ViewRoute::DeliberatePause` match arm and `pause_tick` signal | Builder (`GAP-1`) |
 | `should_apply_nav_event` | Partial | `crates/unscreen-app/src/coordinator.rs:371-392` | Checks `occasional_drawer_open`, `friction_dialog_open`, `completed_session`, and `current_route != ViewRoute::Home`, but retains retired `pending_pause.is_some()` and `ViewRoute::DeliberatePause` conditions on `Home` and `Pause` | Builder (`GAP-1`) |
@@ -45,27 +52,30 @@ generated:
 
 ## Tracked Follow-Up Gaps
 
-- **`GAP-1` (Vestigial `DeliberatePause` Cleanup — Builder):** Remove dormant code retired by [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) `D4` (ensuring zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`):
+- **`GAP-1` (Vestigial `DeliberatePause` & `foreground_epoch` Cleanup — Builder):** Remove dormant code retired by [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) `D4` (ensuring zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`):
   - `crates/unscreen-app/src/views/pause_view.rs` (`DeliberatePauseView`) and its re-exports in `crates/unscreen-app/src/views/mod.rs:6, 14` and `crates/unscreen-app/src/lib.rs:19`
-  - `crates/unscreen-app/src/lib.rs:14, 26, 46-58, 82, 97, 137, 166-171, 209, 232, 259-287` (`PendingDeliberatePause` re-export, `Instant` import, `pause_tick` signal/args, `pause_remaining_secs` polling, and `ViewRoute::DeliberatePause` render arm)
-  - `crates/unscreen-app/src/coordinator.rs:4, 11, 20, 26-30, 51-56, 69-72, 87, 112, 305-323, 375, 387, 416-418, 490-498, 510-549, 567, 581` (`Duration`/`Instant` imports, `DELIBERATE_PAUSE_DURATION`, `ViewRoute::DeliberatePause`, `PendingDeliberatePause`, `LaunchOutcome`, `CoordinatorError::{PauseNotElapsed, NoPendingPause}`, `pending_pause`, `pause_remaining_secs`, `confirm_deliberate_pause`, `cancel_deliberate_pause`, and `now: Instant` parameter on `request_app_launch`)
-  - Audit `PlatformServices::foreground_epoch` (`crates/unscreen-core/src/ports.rs:63, 101, 119, 141, 214-216`, `crates/unscreen-app/src/platform/android.rs:34, 91, 500-502`), whose only production consumer was `PendingDeliberatePause`, and confirm with the operator whether to prune or retain it.
+  - `crates/unscreen-app/src/lib.rs:13-14, 26, 46-58, 82, 97, 137, 166-171, 209, 232, 259-287` (`LaunchOutcome` and `PendingDeliberatePause` re-exports, `Instant` import, `pause_tick` signal/args, `pause_remaining_secs` polling, and `ViewRoute::DeliberatePause` render arm)
+  - `crates/unscreen-app/src/coordinator.rs:4, 11, 20, 26-30, 51-56, 69-72, 87, 104, 112, 305-323, 375, 386-387, 416-418, 483-504, 510-549, 567, 581` (`Duration`/`Instant` imports, `DELIBERATE_PAUSE_DURATION`, `ViewRoute::DeliberatePause`, `PendingDeliberatePause`, `LaunchOutcome`, `CoordinatorError::{PauseNotElapsed, NoPendingPause}`, `pending_pause`, `pause_remaining_secs`, `confirm_deliberate_pause`, `cancel_deliberate_pause`, and `now: Instant` parameter on `request_app_launch`)
+  - Remove retired `PlatformServices::foreground_epoch`, `MockPlatformServices::foreground_epoch`, and `android::FOREGROUND_EPOCH` (`crates/unscreen-core/src/ports.rs:5, 63, 101, 119, 138-143, 214-216`, `crates/unscreen-app/src/platform/android.rs:17, 34, 91, 500-502`, cleaning unused `AtomicU64` imports and simplifying `MockPlatformServices::set_foreground` to `self.foreground.store(val, Ordering::Release)`).
 - **`GAP-2` (Coordinator-Level Active-Session Guard & Tests — Builder):** Enforce the active-session gate ([ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) `D1`, `D4`) directly inside `SessionCoordinator` alongside `GAP-1`:
   - Add `CoordinatorError::NoActiveSession`.
   - Reject `navigate_to(ViewRoute::AllApps)` with `Err(CoordinatorError::NoActiveSession)` when `active_session.is_none()`.
   - Make `visible_apps()` return `VisibleApps::default()` when `active_session.is_none()` and exclude `AppPolicy::Distracting` in all states.
   - Update `request_app_launch(&mut self, app: InstalledApp) -> Result<(), CoordinatorError>` to check `active_session.is_none()` (`Err(CoordinatorError::NoActiveSession)`) before `AppPolicy::Distracting` (`Err(CoordinatorError::BlockedDuringFocus)`).
-  - Replace retired ADR-004 / `DeliberatePause` tests in `crates/unscreen-app/tests/coordinator_tests.rs` (including lines `484-490, 533, 596-675, 694-766, 841-843, 891-965, 1108, 1317`) with tests verifying `NoActiveSession`, `BlockedDuringFocus`, and empty idle `visible_apps()`.
-- **`GAP-3` (Runtime Verification Harness Advisory):** In `scripts/verify-device.sh:211-219`, `prove-lifecycle` taps `"All Apps"` without scrolling first, which can fail if enough `WORK` apps are configured to push the footer below the fold (as noted in [active-focus-session.md](../ui/surface-map/active-focus-session.md)); `Occasional (<N>)` drawer expand/collapse and `Manage Apps` 4-tier policy cycling are not yet covered by automated `verify-device.sh` commands. Note that `ActiveSessionView` suppresses empty `Work` and `Occasional (<N>)` sections on fresh installs (`crates/unscreen-app/src/views/active_view.rs:83-113`).
+  - Replace retired ADR-004 / `DeliberatePause` tests in `crates/unscreen-app/tests/coordinator_tests.rs` (lines `3, 6, 484-492, 596-675, 694-739, 797, 827-849, 891-967, 1108`, while preserving active-session tests at `532-539`, `741-768`, and preserving `ViewRoute::AllApps` at `1143` + `host.peek_count == 11` at `1151` or updating both `1108`/`1143` to `ViewRoute::History`) with tests verifying `NoActiveSession`, `BlockedDuringFocus`, and empty idle `visible_apps()`.
+- **`GAP-3` (Runtime Verification Harness Advisory):** In `scripts/verify-device.sh:211-219`, `prove-lifecycle` taps `"All Apps"` without scrolling first, which can fail if enough `WORK` apps are configured to push the footer below the fold (as noted in [active-focus-session.md](../ui/surface-map/active-focus-session.md)); `Occasional (<N>)` drawer expand/collapse and `Manage Apps` 4-tier policy cycling are not yet covered by automated `verify-device.sh` commands.
+- **`GAP-4` (Bounded `requeue_nav_event` — Builder):** Enforce `MAX_NAV_EVENTS` (64) with drop-oldest overflow semantics inside `AndroidPlatformServices::requeue_nav_event` (`crates/unscreen-app/src/platform/android.rs:504-509`) by guarding `if queue.len() < MAX_NAV_EVENTS { queue.push_front(event); }` (dropping the stale incoming `event` when full so newer lifecycle edges at the back are never evicted).
 
 ---
 
 ## Retired Rules & Contracts Traceability
 
-Historical execution and qualification artifacts ([qualification-s4.md](qualification-s4.md)–[qualification-s6.md](qualification-s6.md)) reference launcher rules from [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md) prior to [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md):
+Historical execution and qualification artifacts ([qualification-s4.md](qualification-s4.md)–[qualification-s6.md](qualification-s6.md)) reference launcher rules and a standalone `docs/contracts/launcher.md` file from [ADR-004](../decisions/adr-004-minimalist-launcher-architecture.md) prior to [ADR-006](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) and the 4-layer document taxonomy consolidation:
 
-| Retired Identifier | Disposition | Governing Decision |
+| Retired Identifier / Artifact | Disposition | Governing Reference |
 | :--- | :--- | :--- |
 | `Rule L5` (Idle 5-second `DeliberatePause`) | Retired; `Distracting` apps are unlaunchable from `unscreen` in all states | [ADR-006 D4](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) |
 | `OC-L5` (`confirm_deliberate_pause`) | Retired; vestigial code tracked for removal in `GAP-1` | [ADR-006 D4](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) |
 | `OC-L5b` (`cancel_deliberate_pause`) | Retired; vestigial code tracked for removal in `GAP-1` | [ADR-006 D4](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) |
+| `PlatformServices::foreground_epoch` / `FOREGROUND_EPOCH` | Retired; vestigial port method/counter tracked for removal in `GAP-1` | [ADR-006 D4](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md) |
+| `docs/contracts/launcher.md` | Consolidated into Layer 2b living architecture | [Launcher Architecture](../architecture/launcher.md) |

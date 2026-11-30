@@ -1,17 +1,19 @@
 ---
-type: "Decision"
+type: "Architecture Decision"
 title: "ADR-004: Minimalist Text-Only Android Launcher Architecture"
 description: "Extend unscreen into a resident Android HOME launcher with PlatformServices launcher methods, PackageManager JNI bridge, atomic policy persistence, and WryActivity Home/Back lifecycle handling"
-status: "accepted (partially superseded by ADR-006)"
-generated:
-  by: "thinker"
-  at: "2026-11-16T01:22:00+08:00"
+id: "ADR-004"
+status: "accepted"
+date: "2026-11-16"
+superseded_by: ""
+generated: { by: "agent/thinker", at: "2026-11-16T01:22:00+08:00" }
+verified: { by: "human:sirius", at: "2026-12-01T02:40:00+08:00" }
 tags: [adr, architecture, rust, dioxus, android, launcher, jni]
 ---
 
 # ADR-004: Minimalist Text-Only Android Launcher Architecture
 
-> **Partially Superseded by [ADR-006](adr-006-session-gated-launcher-and-work-occasional-split.md):** Sections 4 and 5's `AppPolicy::Pinned` model, idle `Home` app launching (`PresetPickerView` pinned list / idle `All Apps`), and the idle 5-second `DeliberatePause` workflow are superseded by ADR-006. Sections 1–3 (`AndroidManifest.xml`, resident `MainActivity.kt` Home/Back/Resume lifecycle, `PlatformServices` port), atomic `JsonStore` persistence (`launcher_config.json`), and `sort_installed_apps` remain in force.
+> **Amended by [ADR-006](adr-006-session-gated-launcher-and-work-occasional-split.md):** Sections 2–3's `foreground_epoch` / `FOREGROUND_EPOCH` support and Sections 4–5's `AppPolicy::Pinned` model, idle `Home` app launching (`PresetPickerView` pinned list / idle `All Apps`), and 5-second `DeliberatePause` workflow are superseded by ADR-006. Sections 1–3's `AndroidManifest.xml`, resident `MainActivity.kt` Home/Back/Resume lifecycle, remaining `PlatformServices` port methods, atomic `JsonStore` persistence (`launcher_config.json`), and `sort_installed_apps` remain in force and are consolidated in the living blueprint [docs/architecture/launcher.md](../architecture/launcher.md).
 
 ## Context & Problem Statement
 Unscreen currently operates as a standalone focus timer ([ADR-001](adr-001-cross-platform-architecture.md), [ADR-002](adr-002-canonical-dioxus-mobile-architecture.md)). Users frequently unlock their phone and reflexively tap distracting apps before noticing or opening `unscreen`.
