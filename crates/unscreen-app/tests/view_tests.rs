@@ -1,20 +1,39 @@
 use dioxus::dioxus_core::{
-    AttributeValue, ElementId, Template, TemplateNode, VirtualDom, WriteMutations,
+    AttributeValue, ElementId, Template, TemplateAttribute, TemplateNode, VirtualDom,
+    WriteMutations,
 };
 use dioxus::prelude::*;
 use unscreen_app::views::manage_apps_view::next_app_policy;
-use unscreen_app::{ActiveSessionView, PresetPickerView};
+use unscreen_app::{ActiveSessionView, FrictionDialog, PresetPickerView};
 use unscreen_core::{AppPolicy, DurationPreset, InstalledApp};
 
 #[derive(Default)]
 struct TextCollector {
     texts: Vec<String>,
+    tags: Vec<&'static str>,
+    styles: Vec<String>,
 }
 
 impl TextCollector {
     fn collect_template_node(&mut self, node: &TemplateNode) {
         match node {
-            TemplateNode::Element { children, .. } => {
+            TemplateNode::Element {
+                tag,
+                attrs,
+                children,
+                ..
+            } => {
+                self.tags.push(*tag);
+                for attr in *attrs {
+                    if let TemplateAttribute::Static {
+                        name: "style",
+                        value,
+                        ..
+                    } = attr
+                    {
+                        self.styles.push((*value).to_string());
+                    }
+                }
                 for child in *children {
                     self.collect_template_node(child);
                 }
@@ -32,6 +51,14 @@ impl TextCollector {
 
     fn contains_substring(&self, expected: &str) -> bool {
         self.texts.iter().any(|t| t.contains(expected))
+    }
+
+    fn has_tag(&self, tag: &str) -> bool {
+        self.tags.contains(&tag)
+    }
+
+    fn has_style_substring(&self, snippet: &str) -> bool {
+        self.styles.iter().any(|s| s.contains(snippet))
     }
 }
 
@@ -62,11 +89,16 @@ impl WriteMutations for TextCollector {
 
     fn set_attribute(
         &mut self,
-        _name: &'static str,
+        name: &'static str,
         _ns: Option<&'static str>,
-        _value: &AttributeValue,
+        value: &AttributeValue,
         _id: ElementId,
     ) {
+        if name == "style" {
+            if let AttributeValue::Text(s) = value {
+                self.styles.push(s.clone());
+            }
+        }
     }
 
     fn set_node_text(&mut self, value: &str, _id: ElementId) {
@@ -124,6 +156,8 @@ fn test_preset_picker_view_excludes_apps_and_all_apps() {
     assert!(!rendered.contains_substring("Occasional"));
     assert!(!rendered.contains_substring("Pinned"));
     assert!(!rendered.contains_substring("All Apps"));
+    assert!(!rendered.contains_substring("Wake-Up"));
+    assert!(rendered.contains_exact("7h"));
 }
 
 #[test]
@@ -141,10 +175,12 @@ fn test_active_session_view_work_expanded_occasional_collapsed_by_default() {
             ActiveSessionView {
                 remaining_secs: 600,
                 preset: DurationPreset::TenMinutes,
+                wake_up_alarm: false,
                 work_apps: work_apps,
                 occasional_apps: occasional_apps,
                 show_occasional: false,
                 show_friction_dialog: false,
+                on_toggle_wake_up: move |_| {},
                 on_launch_app: move |_| {},
                 on_toggle_occasional: move |_| {},
                 on_toggle_friction: move |_| {},
@@ -157,6 +193,9 @@ fn test_active_session_view_work_expanded_occasional_collapsed_by_default() {
     let rendered = collect_rendered_text(active_view_collapsed);
     assert!(rendered.contains_exact("Target: 10m"));
     assert!(rendered.contains_exact("10:00"));
+    assert!(rendered.contains_exact("Wake-Up: Off"));
+    assert!(!rendered.has_tag("img"));
+    assert!(!rendered.has_tag("svg"));
     assert!(rendered.contains_exact("Work"));
     assert!(rendered.contains_exact("Mail"));
     assert!(rendered.contains_exact("Notes"));
@@ -180,10 +219,12 @@ fn test_active_session_view_renders_occasional_apps_when_expanded() {
             ActiveSessionView {
                 remaining_secs: 600,
                 preset: DurationPreset::TenMinutes,
+                wake_up_alarm: false,
                 work_apps: work_apps,
                 occasional_apps: occasional_apps,
                 show_occasional: true,
                 show_friction_dialog: false,
+                on_toggle_wake_up: move |_| {},
                 on_launch_app: move |_| {},
                 on_toggle_occasional: move |_| {},
                 on_toggle_friction: move |_| {},
@@ -209,10 +250,12 @@ fn test_active_session_view_omits_empty_work_and_occasional_sections() {
             ActiveSessionView {
                 remaining_secs: 600,
                 preset: DurationPreset::TenMinutes,
+                wake_up_alarm: false,
                 work_apps: Vec::new(),
                 occasional_apps: Vec::new(),
                 show_occasional: false,
                 show_friction_dialog: false,
+                on_toggle_wake_up: move |_| {},
                 on_launch_app: move |_| {},
                 on_toggle_occasional: move |_| {},
                 on_toggle_friction: move |_| {},
@@ -228,6 +271,117 @@ fn test_active_session_view_omits_empty_work_and_occasional_sections() {
     assert!(!rendered.contains_substring("Occasional"));
     assert!(rendered.contains_exact("All Apps"));
     assert!(rendered.contains_exact("Quit"));
+}
+
+#[test]
+fn test_active_session_view_7h_wakeup_on_and_hour_boundary_formatting() {
+    fn view_7h_on() -> Element {
+        rsx! {
+            ActiveSessionView {
+                remaining_secs: 25_200,
+                preset: DurationPreset::SevenHours,
+                wake_up_alarm: true,
+                work_apps: Vec::new(),
+                occasional_apps: Vec::new(),
+                show_occasional: false,
+                show_friction_dialog: false,
+                on_toggle_wake_up: move |_| {},
+                on_launch_app: move |_| {},
+                on_toggle_occasional: move |_| {},
+                on_toggle_friction: move |_| {},
+                on_open_all_apps: move |_| {},
+                on_abandon: move |_| {},
+            }
+        }
+    }
+
+    fn view_one_hour() -> Element {
+        rsx! {
+            ActiveSessionView {
+                remaining_secs: 3600,
+                preset: DurationPreset::SevenHours,
+                wake_up_alarm: true,
+                work_apps: Vec::new(),
+                occasional_apps: Vec::new(),
+                show_occasional: false,
+                show_friction_dialog: false,
+                on_toggle_wake_up: move |_| {},
+                on_launch_app: move |_| {},
+                on_toggle_occasional: move |_| {},
+                on_toggle_friction: move |_| {},
+                on_open_all_apps: move |_| {},
+                on_abandon: move |_| {},
+            }
+        }
+    }
+
+    fn view_below_one_hour() -> Element {
+        rsx! {
+            ActiveSessionView {
+                remaining_secs: 3599,
+                preset: DurationPreset::SevenHours,
+                wake_up_alarm: false,
+                work_apps: Vec::new(),
+                occasional_apps: Vec::new(),
+                show_occasional: false,
+                show_friction_dialog: false,
+                on_toggle_wake_up: move |_| {},
+                on_launch_app: move |_| {},
+                on_toggle_occasional: move |_| {},
+                on_toggle_friction: move |_| {},
+                on_open_all_apps: move |_| {},
+                on_abandon: move |_| {},
+            }
+        }
+    }
+
+    let rendered_7h = collect_rendered_text(view_7h_on);
+    assert!(rendered_7h.contains_exact("Target: 7h"));
+    assert!(rendered_7h.contains_exact("7:00:00"));
+    assert!(rendered_7h.contains_exact("Wake-Up: On"));
+    assert!(rendered_7h.has_style_substring("font-size: 3.25rem;"));
+    assert!(rendered_7h.has_style_substring("background-color: #000000;"));
+    assert!(!rendered_7h.contains_substring("Snooze"));
+    assert!(!rendered_7h.has_tag("img"));
+    assert!(!rendered_7h.has_tag("svg"));
+
+    let rendered_1h = collect_rendered_text(view_one_hour);
+    assert!(rendered_1h.contains_exact("1:00:00"));
+    assert!(rendered_1h.has_style_substring("font-size: 3.25rem;"));
+
+    let rendered_sub_1h = collect_rendered_text(view_below_one_hour);
+    assert!(rendered_sub_1h.contains_exact("59:59"));
+    assert!(rendered_sub_1h.contains_exact("Wake-Up: Off"));
+    assert!(rendered_sub_1h.has_style_substring("font-size: 4rem;"));
+}
+
+#[test]
+fn test_friction_dialog_multi_hour_and_sub_hour_formatting() {
+    fn dialog_multi_hour() -> Element {
+        rsx! {
+            FrictionDialog {
+                remaining_secs: 24_300,
+                on_cancel: move |_| {},
+                on_confirm: move |_| {},
+            }
+        }
+    }
+
+    fn dialog_sub_hour() -> Element {
+        rsx! {
+            FrictionDialog {
+                remaining_secs: 900,
+                on_cancel: move |_| {},
+                on_confirm: move |_| {},
+            }
+        }
+    }
+
+    let multi = collect_rendered_text(dialog_multi_hour);
+    assert!(multi.contains_substring("6h 45m 00s remaining"));
+
+    let sub = collect_rendered_text(dialog_sub_hour);
+    assert!(sub.contains_substring("15m 00s remaining"));
 }
 
 #[test]

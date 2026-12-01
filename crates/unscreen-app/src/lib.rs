@@ -170,6 +170,7 @@ pub fn App() -> Element {
                 if let Some(active) = coord_read.active_session() {
                     let remaining_secs = active.last_known_remaining_secs;
                     let preset = active.preset;
+                    let wake_up_alarm = active.wake_up_alarm;
                     let show_friction_dialog = coord_read.friction_dialog_open();
                     let show_occasional = coord_read.occasional_drawer_open();
                     let visible = coord_read.visible_apps();
@@ -179,10 +180,16 @@ pub fn App() -> Element {
                         ActiveSessionView {
                             remaining_secs: remaining_secs,
                             preset: preset,
+                            wake_up_alarm: wake_up_alarm,
                             work_apps: visible.work_apps,
                             occasional_apps: visible.occasional_apps,
                             show_occasional: show_occasional,
                             show_friction_dialog: show_friction_dialog,
+                            on_toggle_wake_up: move |enabled| {
+                                if let Err(err) = coordinator.write().set_wake_up_alarm(enabled) {
+                                    coordinator::log_unexpected_coordinator_error("set_wake_up_alarm failed", &err);
+                                }
+                            },
                             on_launch_app: move |app| {
                                 handle_app_launch(coordinator, app);
                             },

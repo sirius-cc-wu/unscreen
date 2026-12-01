@@ -1,6 +1,6 @@
 //! Abstract platform services port for hardware-level operations (alarms, haptics, sounds).
 
-use crate::models::{InstalledApp, SessionId};
+use crate::models::{CompletionAlarmMode, InstalledApp, SessionId};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,7 +58,18 @@ pub trait PlatformServices: Send + Sync {
         &self,
         session_id: SessionId,
         target_epoch_secs: u64,
+        mode: CompletionAlarmMode,
     ) -> Result<(), PlatformError>;
+
+    /// Starts continuous lock-screen wake-up alerting for `session_id` when foregrounded.
+    fn start_wakeup_alarm(&self, _session_id: SessionId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Stops any active continuous wake-up alarm and clears its ongoing notification.
+    fn stop_wakeup_alarm(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     /// Cancels any currently scheduled completion alarm.
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError>;
@@ -104,12 +115,16 @@ pub trait PlatformServices: Send + Sync {
 /// In-memory mock implementation of `PlatformServices` for host testing.
 #[derive(Debug)]
 pub struct MockPlatformServices {
-    pub scheduled_alarms: Mutex<Vec<(SessionId, u64)>>,
+    pub scheduled_alarms: Mutex<Vec<(SessionId, u64, CompletionAlarmMode)>>,
     pub alarm_cancel_count: Mutex<usize>,
     pub haptic_count: Mutex<usize>,
     pub sound_count: Mutex<usize>,
     pub notification_cancel_count: Mutex<usize>,
+    pub wakeup_alarm_started: Mutex<Vec<SessionId>>,
+    pub wakeup_alarm_stop_count: Mutex<usize>,
     pub fail_alarm: Mutex<bool>,
+    pub fail_next_alarms: Mutex<usize>,
+    pub fail_wakeup_alarm: Mutex<bool>,
     pub foreground: Arc<AtomicBool>,
     pub utc_offset_secs: Arc<AtomicI32>,
     pub installed_apps: Mutex<Vec<InstalledApp>>,
@@ -126,7 +141,11 @@ impl Default for MockPlatformServices {
             haptic_count: Mutex::new(0),
             sound_count: Mutex::new(0),
             notification_cancel_count: Mutex::new(0),
+            wakeup_alarm_started: Mutex::new(Vec::new()),
+            wakeup_alarm_stop_count: Mutex::new(0),
             fail_alarm: Mutex::new(false),
+            fail_next_alarms: Mutex::new(0),
+            fail_wakeup_alarm: Mutex::new(false),
             foreground: Arc::new(AtomicBool::new(true)),
             utc_offset_secs: Arc::new(AtomicI32::new(0)),
             installed_apps: Mutex::new(Vec::new()),
@@ -144,6 +163,20 @@ impl MockPlatformServices {
 
     pub fn set_fail_alarm(&self, fail: bool) {
         *self.fail_alarm.lock().unwrap_or_else(|e| e.into_inner()) = fail;
+    }
+
+    pub fn set_fail_next_alarms(&self, count: usize) {
+        *self
+            .fail_next_alarms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = count;
+    }
+
+    pub fn set_fail_wakeup_alarm(&self, fail: bool) {
+        *self
+            .fail_wakeup_alarm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fail;
     }
 
     pub fn set_foreground(&self, val: bool) {
@@ -176,14 +209,48 @@ impl PlatformServices for MockPlatformServices {
         &self,
         session_id: SessionId,
         target_epoch_secs: u64,
+        mode: CompletionAlarmMode,
     ) -> Result<(), PlatformError> {
         if *self.fail_alarm.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(PlatformError::Alarm("Mock alarm failure".into()));
         }
+        {
+            let mut remaining_fails = self
+                .fail_next_alarms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *remaining_fails > 0 {
+                *remaining_fails -= 1;
+                return Err(PlatformError::Alarm("Mock alarm failure".into()));
+            }
+        }
         self.scheduled_alarms
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((session_id, target_epoch_secs));
+            .push((session_id, target_epoch_secs, mode));
+        Ok(())
+    }
+
+    fn start_wakeup_alarm(&self, session_id: SessionId) -> Result<(), PlatformError> {
+        if *self
+            .fail_wakeup_alarm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Err(PlatformError::Alarm("Mock wake-up alarm failure".into()));
+        }
+        self.wakeup_alarm_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_id);
+        Ok(())
+    }
+
+    fn stop_wakeup_alarm(&self) -> Result<(), PlatformError> {
+        *self
+            .wakeup_alarm_stop_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
     }
 

@@ -43,6 +43,34 @@ pub fn calculate_abandoned_elapsed_secs(
     (remaining, elapsed)
 }
 
+/// Formats remaining countdown seconds as `H:MM:SS` for `>= 3600` seconds, or `MM:SS` below 1 hour.
+pub fn format_countdown(remaining_secs: u32) -> String {
+    if remaining_secs >= 3600 {
+        let hours = remaining_secs / 3600;
+        let minutes = (remaining_secs % 3600) / 60;
+        let seconds = remaining_secs % 60;
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        let minutes = remaining_secs / 60;
+        let seconds = remaining_secs % 60;
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Formats remaining duration in prose as `{h}h {m:02}m {s:02}s` for `>= 3600` seconds, or `{m}m {s:02}s` below 1 hour.
+pub fn format_remaining_duration(remaining_secs: u32) -> String {
+    if remaining_secs >= 3600 {
+        let hours = remaining_secs / 3600;
+        let minutes = (remaining_secs % 3600) / 60;
+        let seconds = remaining_secs % 60;
+        format!("{hours}h {minutes:02}m {seconds:02}s")
+    } else {
+        let minutes = remaining_secs / 60;
+        let seconds = remaining_secs % 60;
+        format!("{minutes}m {seconds:02}s")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use unscreen_core::{
     aggregate_daily_totals, enqueue_nav_event, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
-    format_relative_epoch_day, requeue_nav_event, sort_installed_apps, AppPolicy, DailySummary,
-    DurationPreset, FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent,
-    MockPlatformServices, PlatformError, PlatformServices, SessionLog, SessionRestoreResult,
-    SessionState, SessionTickResult, MAX_NAV_EVENTS,
+    format_countdown, format_relative_epoch_day, format_remaining_duration, requeue_nav_event,
+    sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary, DurationPreset,
+    FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent, MockPlatformServices,
+    PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionState,
+    SessionTickResult, MAX_NAV_EVENTS,
 };
 
 /// AC-1.1: Initializing FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000)
@@ -23,6 +24,8 @@ fn test_ac_1_1_session_start() {
     assert_eq!(session.target_end_epoch_secs, 2800);
     assert_eq!(session.last_known_remaining_secs, 1800);
     assert_eq!(session.state, SessionState::Active);
+    assert!(!session.wake_up_alarm);
+    assert_eq!(session.alarm_mode(), CompletionAlarmMode::Gentle);
 }
 
 /// AC-1.2: evaluate_tick(1100) yields SessionTickResult::Running { remaining_secs: 1700 };
@@ -238,6 +241,7 @@ fn test_all_presets_configuration() {
     assert_eq!(DurationPreset::SixtyMinutes.as_seconds(), 3600);
     assert_eq!(DurationPreset::NinetyMinutes.as_seconds(), 5400);
     assert_eq!(DurationPreset::OneHundredTwentyMinutes.as_seconds(), 7200);
+    assert_eq!(DurationPreset::SevenHours.as_seconds(), 25_200);
 
     assert_eq!(DurationPreset::TenMinutes.as_str(), "10m");
     assert_eq!(DurationPreset::TwentyMinutes.as_str(), "20m");
@@ -246,8 +250,56 @@ fn test_all_presets_configuration() {
     assert_eq!(DurationPreset::SixtyMinutes.as_str(), "60m");
     assert_eq!(DurationPreset::NinetyMinutes.as_str(), "90m");
     assert_eq!(DurationPreset::OneHundredTwentyMinutes.as_str(), "120m");
+    assert_eq!(DurationPreset::SevenHours.as_str(), "7h");
 
-    assert_eq!(DurationPreset::ALL.len(), 7);
+    assert_eq!(DurationPreset::ALL.len(), 8);
+    assert_eq!(
+        DurationPreset::ALL.last(),
+        Some(&DurationPreset::SevenHours)
+    );
+}
+
+#[test]
+fn test_w9_countdown_and_remaining_duration_formatting() {
+    let countdown_cases = [
+        (0, "00:00"),
+        (59, "00:59"),
+        (600, "10:00"),
+        (3599, "59:59"),
+        (3600, "1:00:00"),
+        (25_199, "6:59:59"),
+        (25_200, "7:00:00"),
+    ];
+    for (secs, expected) in countdown_cases {
+        assert_eq!(format_countdown(secs), expected, "countdown for {secs}s");
+    }
+
+    let duration_cases = [
+        (0, "0m 00s"),
+        (900, "15m 00s"),
+        (3599, "59m 59s"),
+        (3600, "1h 00m 00s"),
+        (24_300, "6h 45m 00s"),
+        (25_200, "7h 00m 00s"),
+    ];
+    for (secs, expected) in duration_cases {
+        assert_eq!(
+            format_remaining_duration(secs),
+            expected,
+            "remaining duration for {secs}s"
+        );
+    }
+}
+
+#[test]
+fn test_focus_session_alarm_mode_derivation() {
+    let mut session = FocusSession::start(DurationPreset::SevenHours, 1_000_000_000);
+    assert!(!session.wake_up_alarm);
+    assert_eq!(session.alarm_mode(), CompletionAlarmMode::Gentle);
+    assert_eq!(session.target_end_epoch_secs, 1_025_200);
+
+    session.wake_up_alarm = true;
+    assert_eq!(session.alarm_mode(), CompletionAlarmMode::WakeUp);
 }
 
 /// Tests for Howard Hinnant's civil calendar algorithm, epoch day conversion, and relative date formatting.

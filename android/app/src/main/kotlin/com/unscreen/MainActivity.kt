@@ -52,6 +52,12 @@ class MainActivity : WryActivity() {
         nativeSetForeground(true)
         super.onResume()
         webViewRef?.onResume()
+        if (WakeupAlarmService.isRinging()) {
+            val alarmIntent = Intent(this, WakeupAlarmActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            startActivity(alarmIntent)
+        }
     }
 
     override fun onPause() {

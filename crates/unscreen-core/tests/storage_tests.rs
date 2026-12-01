@@ -2,8 +2,8 @@
 
 use tempfile::tempdir;
 use unscreen_core::{
-    AppPolicy, DurationPreset, FocusSession, JsonStore, LauncherConfig, SessionLog, SessionState,
-    StorageError,
+    AppPolicy, CompletionAlarmMode, DurationPreset, FocusSession, JsonStore, LauncherConfig,
+    SessionLog, SessionState, StorageError,
 };
 
 /// AC-1.5: JsonStore atomic persistence:
@@ -207,4 +207,39 @@ fn test_launcher_config_persistence_lifecycle() {
     std::fs::write(&config_path, b"{not valid json").expect("Failed to write corrupt json");
     let err = store.load_launcher_config();
     assert!(matches!(err, Err(StorageError::Serialization(_))));
+}
+
+#[test]
+fn test_w3_legacy_active_session_without_wake_up_alarm_defaults_false() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store = JsonStore::new(tmp.path()).expect("Failed to initialize store");
+    let active_path = tmp.path().join(JsonStore::ACTIVE_SESSION_FILE);
+
+    let legacy_json = r#"{
+        "id": 1700000000000,
+        "preset": "TwentyMinutes",
+        "started_at_epoch_secs": 1700000000,
+        "target_end_epoch_secs": 1700001200,
+        "last_known_remaining_secs": 900,
+        "state": "Active"
+    }"#;
+    std::fs::write(&active_path, legacy_json).expect("Failed to write legacy active_session.json");
+
+    let loaded = store
+        .load_active()
+        .expect("Legacy active_session.json must deserialize")
+        .expect("Expected Some(FocusSession)");
+    assert!(!loaded.wake_up_alarm);
+    assert_eq!(loaded.alarm_mode(), CompletionAlarmMode::Gentle);
+
+    let mut enabled = loaded;
+    enabled.wake_up_alarm = true;
+    store.save_active(&enabled).expect("save active");
+
+    let reloaded = store
+        .load_active()
+        .expect("reload active")
+        .expect("Expected Some(FocusSession)");
+    assert!(reloaded.wake_up_alarm);
+    assert_eq!(reloaded.alarm_mode(), CompletionAlarmMode::WakeUp);
 }

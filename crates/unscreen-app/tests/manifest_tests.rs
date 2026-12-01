@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use unscreen_app::coordinator::SessionCoordinator;
 use unscreen_app::platform::MockPlatformServices;
-use unscreen_core::{DurationPreset, JsonStore, PlatformServices};
+use unscreen_core::{CompletionAlarmMode, DurationPreset, JsonStore, PlatformServices};
 
 fn get_manifest_content() -> String {
     let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -86,6 +86,42 @@ fn test_ac_3_1_manifest_permissions_and_components() {
         content.contains("android:exported=\"false\""),
         "CompletionAlarmReceiver must have android:exported=\"false\""
     );
+
+    // 3. Wake-Up Alarm Permissions, Service, and Activity (AW3, W8)
+    for perm in [
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+    ] {
+        assert!(content.contains(perm), "Manifest must declare {perm}");
+    }
+
+    assert!(
+        content.contains("android:name=\".WakeupAlarmService\""),
+        "Manifest must register .WakeupAlarmService"
+    );
+    assert!(
+        content.contains("android:foregroundServiceType=\"mediaPlayback\""),
+        "WakeupAlarmService must declare foregroundServiceType=\"mediaPlayback\""
+    );
+
+    assert!(
+        content.contains("android:name=\".WakeupAlarmActivity\""),
+        "Manifest must register .WakeupAlarmActivity"
+    );
+    for attr in [
+        "android:excludeFromRecents=\"true\"",
+        "android:launchMode=\"singleTop\"",
+        "android:showWhenLocked=\"true\"",
+        "android:turnScreenOn=\"true\"",
+        "android:taskAffinity=\"\"",
+        "android:theme=\"@style/WakeupAlarmTheme\"",
+    ] {
+        assert!(
+            content.contains(attr),
+            "WakeupAlarmActivity must declare {attr}"
+        );
+    }
 }
 
 #[test]
@@ -118,13 +154,31 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
     let session_id = 123456789;
     let target_epoch_secs = 10001800;
     assert!(mock_platform
-        .schedule_completion_alarm(session_id, target_epoch_secs)
+        .schedule_completion_alarm(session_id, target_epoch_secs, CompletionAlarmMode::Gentle)
+        .is_ok());
+    assert!(mock_platform
+        .schedule_completion_alarm(session_id, target_epoch_secs, CompletionAlarmMode::WakeUp)
         .is_ok());
     {
         let scheduled = mock_platform.scheduled_alarms.lock().unwrap();
-        assert_eq!(scheduled.len(), 1);
-        assert_eq!(scheduled[0], (session_id, target_epoch_secs));
+        assert_eq!(scheduled.len(), 2);
+        assert_eq!(
+            scheduled[0],
+            (session_id, target_epoch_secs, CompletionAlarmMode::Gentle)
+        );
+        assert_eq!(
+            scheduled[1],
+            (session_id, target_epoch_secs, CompletionAlarmMode::WakeUp)
+        );
     }
+
+    assert!(mock_platform.start_wakeup_alarm(session_id).is_ok());
+    assert_eq!(
+        *mock_platform.wakeup_alarm_started.lock().unwrap(),
+        vec![session_id]
+    );
+    assert!(mock_platform.stop_wakeup_alarm().is_ok());
+    assert_eq!(*mock_platform.wakeup_alarm_stop_count.lock().unwrap(), 1);
 
     assert!(mock_platform.cancel_completion_alarm().is_ok());
     assert_eq!(*mock_platform.alarm_cancel_count.lock().unwrap(), 1);
@@ -148,8 +202,15 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
     // Check alarm was scheduled via coordinator
     {
         let scheduled = mock_platform.scheduled_alarms.lock().unwrap();
-        assert_eq!(scheduled.len(), 2);
-        assert_eq!(scheduled[1], (session.id, start_now_secs + 1200));
+        assert_eq!(scheduled.len(), 3);
+        assert_eq!(
+            scheduled[2],
+            (
+                session.id,
+                start_now_secs + 1200,
+                CompletionAlarmMode::Gentle
+            )
+        );
     }
 
     // Abandon cancels alarm

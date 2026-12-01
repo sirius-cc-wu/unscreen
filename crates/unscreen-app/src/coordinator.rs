@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 use unscreen_core::{
-    aggregate_daily_totals, sort_installed_apps, AppPolicy, DailySummary, DurationPreset,
-    FocusSession, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent, PlatformError,
-    PlatformServices, SessionLog, SessionRestoreResult, SessionTickResult, StorageError,
+    aggregate_daily_totals, sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary,
+    DurationPreset, FocusSession, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent,
+    PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionTickResult,
+    StorageError,
 };
 
 /// Navigation routes for the minimalist launcher and focus views.
@@ -106,8 +107,11 @@ impl SessionCoordinator {
         let session = FocusSession::start(preset, now_millis);
 
         // Schedule hardware/OS completion alarm first
-        self.platform
-            .schedule_completion_alarm(session.id, session.target_end_epoch_secs)?;
+        self.platform.schedule_completion_alarm(
+            session.id,
+            session.target_end_epoch_secs,
+            CompletionAlarmMode::Gentle,
+        )?;
 
         // Persist active snapshot; rollback alarm if persistence fails
         if let Err(e) = self.store.save_active(&session) {
@@ -122,6 +126,51 @@ impl SessionCoordinator {
         self.completed_session = None;
         self.reset_navigation_state();
         Ok(session)
+    }
+
+    /// Toggles the per-session wake-up alarm mode (`Gentle` vs `WakeUp`) with fail-closed rollback (`OC-W1`).
+    pub fn set_wake_up_alarm(&mut self, enabled: bool) -> Result<(), CoordinatorError> {
+        let Some(session) = self.active_session.as_ref() else {
+            return Err(CoordinatorError::NoActiveSession);
+        };
+        if session.wake_up_alarm == enabled {
+            return Ok(());
+        }
+
+        let prev_mode = session.alarm_mode();
+        let new_mode = if enabled {
+            CompletionAlarmMode::WakeUp
+        } else {
+            CompletionAlarmMode::Gentle
+        };
+
+        if let Err(err) = self.platform.schedule_completion_alarm(
+            session.id,
+            session.target_end_epoch_secs,
+            new_mode,
+        ) {
+            let _ = self.platform.schedule_completion_alarm(
+                session.id,
+                session.target_end_epoch_secs,
+                prev_mode,
+            );
+            return Err(CoordinatorError::Platform(err));
+        }
+
+        let mut updated = session.clone();
+        updated.wake_up_alarm = enabled;
+
+        if let Err(err) = self.store.save_active(&updated) {
+            let _ = self.platform.schedule_completion_alarm(
+                session.id,
+                session.target_end_epoch_secs,
+                prev_mode,
+            );
+            return Err(CoordinatorError::Storage(err));
+        }
+
+        self.active_session = Some(updated);
+        Ok(())
     }
 
     /// Operation Contract 5: Evaluates a 1Hz periodic tick or foreground wake event.
@@ -154,8 +203,12 @@ impl SessionCoordinator {
 
                 // Stale Resume Rule: <= 2s triggers sensory cues; > 2s suppresses them
                 if current_epoch_secs <= log.ended_at_epoch_secs + 2 {
-                    let _ = self.platform.trigger_haptic();
-                    let _ = self.platform.play_completion_sound();
+                    let trigger_gentle =
+                        !session.wake_up_alarm || self.platform.start_wakeup_alarm(log.id).is_err();
+                    if trigger_gentle {
+                        let _ = self.platform.trigger_haptic();
+                        let _ = self.platform.play_completion_sound();
+                    }
                 }
 
                 self.store.append_log(&log)?;
@@ -180,6 +233,7 @@ impl SessionCoordinator {
 
         let log = session.abandon(current_epoch_secs);
         let _ = self.platform.cancel_completion_alarm();
+        let _ = self.platform.stop_wakeup_alarm();
         self.store.append_log(&log)?;
         self.store.clear_active()?;
         self.active_session = None;
@@ -216,6 +270,7 @@ impl SessionCoordinator {
                 self.platform.schedule_completion_alarm(
                     active_session.id,
                     active_session.target_end_epoch_secs,
+                    active_session.alarm_mode(),
                 )?;
                 self.active_session = Some(active_session.clone());
                 self.reset_navigation_state();
@@ -267,6 +322,7 @@ impl SessionCoordinator {
     /// Operation Contract 10: Clears the completed session reference upon user dismissal.
     pub fn dismiss_completion(&mut self) -> Result<(), CoordinatorError> {
         let _ = self.platform.cancel_notification();
+        let _ = self.platform.stop_wakeup_alarm();
         self.completed_session = None;
         self.reset_navigation_state();
         Ok(())

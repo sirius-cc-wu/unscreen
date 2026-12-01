@@ -1,6 +1,7 @@
 //! Gentle Friction modal speed bump to prevent impulsive exits during active focus sessions.
 
 use dioxus::prelude::*;
+use unscreen_core::format_remaining_duration;
 
 #[component]
 pub fn FrictionDialog(
@@ -8,8 +9,7 @@ pub fn FrictionDialog(
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
 ) -> Element {
-    let mins = remaining_secs / 60;
-    let secs = remaining_secs % 60;
+    let remaining_text = format_remaining_duration(remaining_secs);
 
     rsx! {
         div {
@@ -22,7 +22,7 @@ pub fn FrictionDialog(
                 }
                 p {
                     style: "font-size: 0.95rem; color: #aaaaaa; margin-bottom: 24px; line-height: 1.4;",
-                    "Take a deep breath. You have {mins}m {secs:02}s remaining. Are you sure you want to end this session early?"
+                    "Take a deep breath. You have {remaining_text} remaining. Are you sure you want to end this session early?"
                 }
                 div {
                     style: "display: flex; flex-direction: column; gap: 12px;",

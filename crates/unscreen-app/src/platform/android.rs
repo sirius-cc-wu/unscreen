@@ -17,12 +17,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use unscreen_core::{
-    enqueue_nav_event, requeue_nav_event, InstalledApp, LauncherNavEvent, PlatformError,
-    PlatformServices, SessionId,
+    enqueue_nav_event, requeue_nav_event, CompletionAlarmMode, InstalledApp, LauncherNavEvent,
+    PlatformError, PlatformServices, SessionId,
 };
 
 /// Constant request code for completion alarm PendingIntent to ensure matching intent filters.
 const ALARM_REQUEST_CODE: i32 = 1001;
+
+/// Constant request code for `AlarmClockInfo` showIntent targeting `MainActivity`.
+const SHOW_ALARM_REQUEST_CODE: i32 = 1004;
 
 /// Intent flags for launching an external app from ApplicationContext (`FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`).
 const LAUNCH_FLAGS: i32 = 0x10000000 | 0x00200000;
@@ -186,7 +189,42 @@ where
         .attach_current_thread()
         .map_err(|e| AndroidJniError::Init(format!("Failed to attach thread: {e}")))?;
 
-    env.with_local_frame(32, |local_env| f(local_env, app_ctx.as_obj()))
+    env.with_local_frame(64, |local_env| f(local_env, app_ctx.as_obj()))
+}
+
+/// Shared intent builder creating explicit Intent via `setClassName` (never `find_class` on `com.unscreen.*`).
+fn build_intent_for_class<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &JObject,
+    class_name: &str,
+    action: Option<&str>,
+) -> Result<JObject<'local>, AndroidJniError> {
+    let intent_class = jcall(env, |e| e.find_class("android/content/Intent"))?;
+    let intent = jcall(env, |e| e.new_object(&intent_class, "()V", &[]))?;
+
+    let class_str = jcall(env, |e| e.new_string(class_name))?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            &intent,
+            "setClassName",
+            "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(context), JValue::Object(&class_str.into())],
+        )
+    })?;
+
+    if let Some(action_name) = action {
+        let action_str = jcall(env, |e| e.new_string(action_name))?;
+        let _ = jcall(env, |e| {
+            e.call_method(
+                &intent,
+                "setAction",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&action_str.into())],
+            )
+        })?;
+    }
+
+    Ok(intent)
 }
 
 /// Shared intent builder creating explicit Intent directed at `CompletionAlarmReceiver`.
@@ -194,34 +232,54 @@ fn build_alarm_intent<'local>(
     env: &mut jni::JNIEnv<'local>,
     context: &JObject,
 ) -> Result<JObject<'local>, AndroidJniError> {
-    let intent_class = jcall(env, |e| e.find_class("android/content/Intent"))?;
-    let intent = jcall(env, |e| e.new_object(&intent_class, "()V", &[]))?;
+    build_intent_for_class(
+        env,
+        context,
+        "com.unscreen.CompletionAlarmReceiver",
+        Some("com.unscreen.ACTION_SESSION_COMPLETED"),
+    )
+}
 
-    let class_name = jcall(env, |e| {
-        e.new_string("com.unscreen.CompletionAlarmReceiver")
-    })?;
-    let _ = jcall(env, |e| {
-        e.call_method(
-            &intent,
-            "setClassName",
-            "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
-            &[JValue::Object(context), JValue::Object(&class_name.into())],
+/// Cancels any existing slot `1001` broadcast `PendingIntent` if present.
+fn cancel_existing_alarm_slot(
+    env: &mut jni::JNIEnv,
+    context: &JObject,
+    alarm_manager: &JObject,
+    pending_intent_class: &jni::objects::JClass,
+) -> Result<(), AndroidJniError> {
+    let lookup_intent = build_alarm_intent(env, context)?;
+
+    // PendingIntent.FLAG_NO_CREATE (0x20000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
+    let no_create_flags = 0x20000000i32 | 0x04000000i32;
+    let existing_pi = jcall(env, |e| {
+        e.call_static_method(
+            pending_intent_class,
+            "getBroadcast",
+            "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+            &[
+                JValue::Object(context),
+                JValue::Int(ALARM_REQUEST_CODE),
+                JValue::Object(&lookup_intent),
+                JValue::Int(no_create_flags),
+            ],
         )
-    })?;
+    })?
+    .l()?;
 
-    let action_str = jcall(env, |e| {
-        e.new_string("com.unscreen.ACTION_SESSION_COMPLETED")
-    })?;
-    let _ = jcall(env, |e| {
-        e.call_method(
-            &intent,
-            "setAction",
-            "(Ljava/lang/String;)Landroid/content/Intent;",
-            &[JValue::Object(&action_str.into())],
-        )
-    })?;
+    if !existing_pi.as_raw().is_null() {
+        jcall(env, |e| {
+            e.call_method(
+                alarm_manager,
+                "cancel",
+                "(Landroid/app/PendingIntent;)V",
+                &[JValue::Object(&existing_pi)],
+            )
+        })?;
 
-    Ok(intent)
+        jcall(env, |e| e.call_method(&existing_pi, "cancel", "()V", &[]))?;
+    }
+
+    Ok(())
 }
 
 /// Resolves the internal storage directory on Android (`Context.getFilesDir()`).
@@ -256,48 +314,48 @@ impl AndroidPlatformServices {
 }
 
 impl PlatformServices for AndroidPlatformServices {
-    /// Schedules an exact OS alarm using `AlarmManager.setExactAndAllowWhileIdle()`.
-    /// Uses `PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE` (API 31+).
+    /// Schedules an exact OS alarm using `AlarmManager.setAlarmClock()` (`WakeUp`) or
+    /// `AlarmManager.setExactAndAllowWhileIdle()` (`Gentle`).
+    /// Pre-constructs all replacement JNI objects before cancelling slot `1001`.
     fn schedule_completion_alarm(
         &self,
         session_id: SessionId,
         target_epoch_secs: u64,
+        mode: CompletionAlarmMode,
     ) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
+            // 1. Pre-construct replacement Intent, extras, AlarmManager, and AlarmClockInfo BEFORE cancelling slot 1001.
             let intent = build_alarm_intent(env, context)?;
 
-            let extra_key = jcall(env, |e| e.new_string("session_id"))?;
+            let session_id_key = jcall(env, |e| e.new_string("session_id"))?;
             let _ = jcall(env, |e| {
                 e.call_method(
                     &intent,
                     "putExtra",
                     "(Ljava/lang/String;J)Landroid/content/Intent;",
                     &[
-                        JValue::Object(&extra_key.into()),
+                        JValue::Object(&session_id_key.into()),
                         JValue::Long(session_id as i64),
                     ],
                 )
             })?;
 
-            // PendingIntent.FLAG_UPDATE_CURRENT (0x08000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
-            let flags = 0x08000000i32 | 0x04000000i32;
-            let pending_intent_class =
-                jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
-
-            let pending_intent = jcall(env, |e| {
-                e.call_static_method(
-                    &pending_intent_class,
-                    "getBroadcast",
-                    "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+            let wake_up_key = jcall(env, |e| e.new_string("wake_up_alarm"))?;
+            let wake_up_flag = u8::from(mode == CompletionAlarmMode::WakeUp);
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;Z)Landroid/content/Intent;",
                     &[
-                        JValue::Object(context),
-                        JValue::Int(ALARM_REQUEST_CODE),
-                        JValue::Object(&intent),
-                        JValue::Int(flags),
+                        JValue::Object(&wake_up_key.into()),
+                        JValue::Bool(wake_up_flag),
                     ],
                 )
-            })?
-            .l()?;
+            })?;
+
+            let pending_intent_class =
+                jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
 
             let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
             let alarm_manager = jcall(env, |e| {
@@ -310,37 +368,49 @@ impl PlatformServices for AndroidPlatformServices {
             })?
             .l()?;
 
-            let target_millis = (target_epoch_secs as i64) * 1000;
-            let rtc_wakeup = 0i32; // AlarmManager.RTC_WAKEUP
+            let target_millis = (target_epoch_secs as i64).saturating_mul(1000);
+            // PendingIntent.FLAG_UPDATE_CURRENT (0x08000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
+            let update_flags = 0x08000000i32 | 0x04000000i32;
 
-            let _ = jcall(env, |e| {
-                e.call_method(
-                    &alarm_manager,
-                    "setExactAndAllowWhileIdle",
-                    "(IJLandroid/app/PendingIntent;)V",
-                    &[
-                        JValue::Int(rtc_wakeup),
-                        JValue::Long(target_millis),
-                        JValue::Object(&pending_intent),
-                    ],
-                )
-            })?;
+            let alarm_clock_info = if mode == CompletionAlarmMode::WakeUp {
+                let show_intent =
+                    build_intent_for_class(env, context, "com.unscreen.MainActivity", None)?;
+                let show_pending_intent = jcall(env, |e| {
+                    e.call_static_method(
+                        &pending_intent_class,
+                        "getActivity",
+                        "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+                        &[
+                            JValue::Object(context),
+                            JValue::Int(SHOW_ALARM_REQUEST_CODE),
+                            JValue::Object(&show_intent),
+                            JValue::Int(update_flags),
+                        ],
+                    )
+                })?
+                .l()?;
 
-            Ok(())
-        })
-        .map_err(|e| PlatformError::Alarm(format!("schedule_completion_alarm: {e}")))
-    }
+                let alarm_clock_info_class =
+                    jcall(env, |e| e.find_class("android/app/AlarmManager$AlarmClockInfo"))?;
+                let info = jcall(env, |e| {
+                    e.new_object(
+                        &alarm_clock_info_class,
+                        "(JLandroid/app/PendingIntent;)V",
+                        &[
+                            JValue::Long(target_millis),
+                            JValue::Object(&show_pending_intent),
+                        ],
+                    )
+                })?;
+                Some(info)
+            } else {
+                None
+            };
 
-    /// Cancels scheduled completion alarm using `PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE`.
-    fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
-        with_env_and_context(|env, context| {
-            let intent = build_alarm_intent(env, context)?;
+            // 2. Cancel existing slot 1001 alarm + PendingIntent (clears any previous setAlarmClock badge).
+            cancel_existing_alarm_slot(env, context, &alarm_manager, &pending_intent_class)?;
 
-            // PendingIntent.FLAG_NO_CREATE (0x20000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
-            let flags = 0x20000000i32 | 0x04000000i32;
-            let pending_intent_class =
-                jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
-
+            // 3. Create new broadcast PendingIntent for slot 1001 and schedule the requested alarm mode.
             let pending_intent = jcall(env, |e| {
                 e.call_static_method(
                     &pending_intent_class,
@@ -350,37 +420,123 @@ impl PlatformServices for AndroidPlatformServices {
                         JValue::Object(context),
                         JValue::Int(ALARM_REQUEST_CODE),
                         JValue::Object(&intent),
-                        JValue::Int(flags),
+                        JValue::Int(update_flags),
                     ],
                 )
             })?
             .l()?;
 
-            if !pending_intent.as_raw().is_null() {
-                let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
-                let alarm_manager = jcall(env, |e| {
-                    e.call_method(
-                        context,
-                        "getSystemService",
-                        "(Ljava/lang/String;)Ljava/lang/Object;",
-                        &[JValue::Object(&alarm_service_str.into())],
-                    )
-                })?
-                .l()?;
-
-                jcall(env, |e| {
+            if let Some(info) = alarm_clock_info {
+                let _ = jcall(env, |e| {
                     e.call_method(
                         &alarm_manager,
-                        "cancel",
-                        "(Landroid/app/PendingIntent;)V",
-                        &[JValue::Object(&pending_intent)],
+                        "setAlarmClock",
+                        "(Landroid/app/AlarmManager$AlarmClockInfo;Landroid/app/PendingIntent;)V",
+                        &[JValue::Object(&info), JValue::Object(&pending_intent)],
                     )
                 })?;
-
-                jcall(env, |e| {
-                    e.call_method(&pending_intent, "cancel", "()V", &[])
+            } else {
+                let rtc_wakeup = 0i32; // AlarmManager.RTC_WAKEUP
+                let _ = jcall(env, |e| {
+                    e.call_method(
+                        &alarm_manager,
+                        "setExactAndAllowWhileIdle",
+                        "(IJLandroid/app/PendingIntent;)V",
+                        &[
+                            JValue::Int(rtc_wakeup),
+                            JValue::Long(target_millis),
+                            JValue::Object(&pending_intent),
+                        ],
+                    )
                 })?;
             }
+
+            Ok(())
+        })
+        .map_err(|e| PlatformError::Alarm(format!("schedule_completion_alarm: {e}")))
+    }
+
+    /// Starts `WakeupAlarmService` from foreground context (`started_as_foreground = false`).
+    fn start_wakeup_alarm(&self, session_id: SessionId) -> Result<(), PlatformError> {
+        with_env_and_context(|env, context| {
+            let intent = build_intent_for_class(
+                env,
+                context,
+                "com.unscreen.WakeupAlarmService",
+                Some("com.unscreen.ACTION_START_WAKEUP_ALARM"),
+            )?;
+
+            let session_id_key = jcall(env, |e| e.new_string("session_id"))?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;J)Landroid/content/Intent;",
+                    &[
+                        JValue::Object(&session_id_key.into()),
+                        JValue::Long(session_id as i64),
+                    ],
+                )
+            })?;
+
+            let fg_key = jcall(env, |e| e.new_string("started_as_foreground"))?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "putExtra",
+                    "(Ljava/lang/String;Z)Landroid/content/Intent;",
+                    &[JValue::Object(&fg_key.into()), JValue::Bool(0)],
+                )
+            })?;
+
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "startService",
+                    "(Landroid/content/Intent;)Landroid/content/ComponentName;",
+                    &[JValue::Object(&intent)],
+                )
+            })?;
+
+            Ok(())
+        })
+        .map_err(|e| PlatformError::Alarm(format!("start_wakeup_alarm: {e}")))
+    }
+
+    /// Stops `WakeupAlarmService` via `Context.stopService`.
+    fn stop_wakeup_alarm(&self) -> Result<(), PlatformError> {
+        with_env_and_context(|env, context| {
+            let intent =
+                build_intent_for_class(env, context, "com.unscreen.WakeupAlarmService", None)?;
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "stopService",
+                    "(Landroid/content/Intent;)Z",
+                    &[JValue::Object(&intent)],
+                )
+            })?;
+            Ok(())
+        })
+        .map_err(|e| PlatformError::Alarm(format!("stop_wakeup_alarm: {e}")))
+    }
+
+    /// Cancels scheduled completion alarm using `PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE`.
+    fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
+        with_env_and_context(|env, context| {
+            let pending_intent_class = jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
+            let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
+            let alarm_manager = jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&alarm_service_str.into())],
+                )
+            })?
+            .l()?;
+
+            cancel_existing_alarm_slot(env, context, &alarm_manager, &pending_intent_class)?;
 
             Ok(())
         })
