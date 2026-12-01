@@ -29,9 +29,9 @@ Conformance Record: [Launcher Conformance Record](../verification/conformance-la
 
 ### L1. Idle Home Screen & `AllApps` Route Gate
 
-When no focus session is active, the `Home` screen (`PresetPickerView`) must display only the discrete focus duration presets (`10m`–`120m`), `Manage Apps`, and `View History`. While idle, `PresetPickerView` must not display app launch items or `All Apps`, navigating to `ViewRoute::AllApps` must be rejected with `Err(CoordinatorError::NoActiveSession)`, and `AllAppsView` must not be rendered.
+When no focus session is active, the `Home` screen (`PresetPickerView`) must display only the discrete focus duration presets (`10m`–`120m`, `7h`), `Manage Apps`, and `View History`. While idle, `PresetPickerView` must not display app launch items or `All Apps`, navigating to `ViewRoute::AllApps` must be rejected with `Err(CoordinatorError::NoActiveSession)`, and `AllAppsView` must not be rendered.
 
-- Example: Given no focus session is active and `"Camera"` has policy `Work`, viewing `Home` renders only `"10m"`–`"120m"`, `"Manage Apps"`, and `"View History"` (without `"Camera"` or `"All Apps"`), and calling `navigate_to(ViewRoute::AllApps)` returns `Err(CoordinatorError::NoActiveSession)` while keeping `current_route() == ViewRoute::Home`.
+- Example: Given no focus session is active and `"Camera"` has policy `Work`, viewing `Home` renders only `"10m"`–`"120m"`, `"7h"`, `"Manage Apps"`, and `"View History"` (without `"Camera"` or `"All Apps"`), and calling `navigate_to(ViewRoute::AllApps)` returns `Err(CoordinatorError::NoActiveSession)` while keeping `current_route() == ViewRoute::Home`.
 
 ### L2. Pure Text-Only OLED Aesthetics
 
@@ -103,7 +103,7 @@ Feature: Session-Gated Minimalist Text-Only Launcher
     And "Camera" has policy "Work"
     And "Maps" has policy "Occasional"
     When I view the Home screen
-    Then I see the focus duration presets ("10m", "20m", "30m", "45m", "60m", "90m", "120m")
+    Then I see the focus duration presets ("10m", "20m", "30m", "45m", "60m", "90m", "120m", "7h")
     And I see "Manage Apps" and "View History"
     And I do not see "Camera", "Maps", or "All Apps"
     And no app icons are rendered
