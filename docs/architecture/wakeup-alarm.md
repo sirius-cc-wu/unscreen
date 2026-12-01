@@ -56,23 +56,23 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     participant User
-    participant App as "SessionCoordinator / UI"
-    participant Android as "AndroidPlatformServices / AlarmManager"
-    participant Native as "Receiver -> WakeupAlarmService -> WakeupAlarmActivity"
+    participant App as SessionCoordinator / UI
+    participant Android as AndroidPlatformServices / AlarmManager
+    participant Native as Receiver / WakeupAlarmService / WakeupAlarmActivity
 
     User->>App: Tap "Wake-Up: Off" during active session
     App->>Android: schedule_completion_alarm(id, target_end, WakeUp)
     Android->>Android: Cancel slot 1001, then setAlarmClock(target_end)
     App->>App: Persist active_session.json (wake_up_alarm = true)
-    Note over Native: Device sleeps; target_end arrives in Deep Doze
+    Note over Native: Device sleeps, target_end arrives in Deep Doze
     Android->>Native: Broadcast ACTION_SESSION_COMPLETED (wake_up_alarm = true)
-    Native->>Native: startForegroundService -> startForeground(mediaPlayback)
+    Native->>Native: startForegroundService then startForeground(mediaPlayback)
     Native->>Native: Loop STREAM_ALARM + VibrationAttributes.USAGE_ALARM + full-screen Intent
     Native->>User: Display OLED WakeupAlarmActivity ("Stop") + ongoing notification
     User->>Native: Tap "Stop" (or 300s auto-silence fires)
     Native->>Native: releaseResourcesAndStop(false), finish WakeupAlarmActivity
     User->>App: Open/resume MainActivity
-    App->>App: restore_on_launch / tick -> 1 Completed log, CompletionView (no re-ring)
+    App->>App: restore_on_launch / tick logs 1 Completed record, CompletionView (no re-ring)
 ```
 
 - **Downward Dependency Rule:** `android/` and `crates/unscreen-app` depend downward on `crates/unscreen-core`. `crates/unscreen-core` has zero dependencies on `unscreen-app`, Dioxus, Tokio, or Android JNI.
