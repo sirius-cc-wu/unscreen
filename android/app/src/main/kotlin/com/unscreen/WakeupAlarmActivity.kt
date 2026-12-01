@@ -87,6 +87,14 @@ class WakeupAlarmActivity : AppCompatActivity() {
         setContentView(root)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!WakeupAlarmService.isRinging()) {
+            finish()
+            return
+        }
+    }
+
     override fun onDestroy() {
         WakeupAlarmService.unregisterActivity(this)
         super.onDestroy()

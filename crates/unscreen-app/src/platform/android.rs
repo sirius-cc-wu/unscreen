@@ -240,6 +240,29 @@ fn build_alarm_intent<'local>(
     )
 }
 
+/// Resolves Android's `AlarmManager` system service, failing closed if null.
+fn get_alarm_manager<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &JObject,
+) -> Result<JObject<'local>, AndroidJniError> {
+    let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
+    let alarm_manager = jcall(env, |e| {
+        e.call_method(
+            context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(&alarm_service_str.into())],
+        )
+    })?
+    .l()?;
+
+    if alarm_manager.as_raw().is_null() {
+        return Err(AndroidJniError::Init("AlarmManager service is null".into()));
+    }
+
+    Ok(alarm_manager)
+}
+
 /// Cancels any existing slot `1001` broadcast `PendingIntent` if present.
 fn cancel_existing_alarm_slot(
     env: &mut jni::JNIEnv,
@@ -357,16 +380,7 @@ impl PlatformServices for AndroidPlatformServices {
             let pending_intent_class =
                 jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
 
-            let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
-            let alarm_manager = jcall(env, |e| {
-                e.call_method(
-                    context,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(&alarm_service_str.into())],
-                )
-            })?
-            .l()?;
+            let alarm_manager = get_alarm_manager(env, context)?;
 
             let target_millis = (target_epoch_secs as i64).saturating_mul(1000);
             // PendingIntent.FLAG_UPDATE_CURRENT (0x08000000) | PendingIntent.FLAG_IMMUTABLE (0x04000000)
@@ -525,16 +539,7 @@ impl PlatformServices for AndroidPlatformServices {
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
             let pending_intent_class = jcall(env, |e| e.find_class("android/app/PendingIntent"))?;
-            let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
-            let alarm_manager = jcall(env, |e| {
-                e.call_method(
-                    context,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(&alarm_service_str.into())],
-                )
-            })?
-            .l()?;
+            let alarm_manager = get_alarm_manager(env, context)?;
 
             cancel_existing_alarm_slot(env, context, &alarm_manager, &pending_intent_class)?;
 

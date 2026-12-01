@@ -13,7 +13,6 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -111,24 +110,31 @@ class WakeupAlarmService : Service() {
         ensureWakeupChannel()
 
         // Step 1: Promote startForeground unconditionally first whenever started via startForegroundService.
+        var step1PromotedSessionId: Long? = null
+        var step1PromotedFullScreen = false
         if (startedAsForeground) {
             val isIdlePlaceholder =
                 activeSessionId == -1L && (sessionId == -1L || sessionId == lastStoppedSessionId)
-            val notification = if (isIdlePlaceholder) {
-                buildOngoingAlarmNotification(sessionId = -1L, includeFullScreenIntent = false)
+            val notifSessionId = if (isIdlePlaceholder) {
+                -1L
+            } else if (activeSessionId != -1L) {
+                activeSessionId
             } else {
-                val notifSessionId = if (activeSessionId != -1L) activeSessionId else sessionId
-                buildOngoingAlarmNotification(
-                    sessionId = notifSessionId,
-                    includeFullScreenIntent = true
-                )
+                sessionId
             }
+            val includeFullScreen = !isIdlePlaceholder
+            val notification = buildOngoingAlarmNotification(
+                sessionId = notifSessionId,
+                includeFullScreenIntent = includeFullScreen
+            )
             ServiceCompat.startForeground(
                 this,
                 WAKEUP_NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             )
+            step1PromotedSessionId = notifSessionId
+            step1PromotedFullScreen = includeFullScreen
         }
 
         // Step 2: Reject missing or already-stopped session IDs cleanly.
@@ -153,14 +159,33 @@ class WakeupAlarmService : Service() {
             releaseSensoryResources()
         }
 
-        val activeNotification =
-            buildOngoingAlarmNotification(sessionId = sessionId, includeFullScreenIntent = true)
-        ServiceCompat.startForeground(
-            this,
-            WAKEUP_NOTIFICATION_ID,
-            activeNotification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-        )
+        val alreadyPromotedForSession =
+            startedAsForeground && step1PromotedFullScreen && step1PromotedSessionId == sessionId
+        if (!alreadyPromotedForSession) {
+            val activeNotification =
+                buildOngoingAlarmNotification(sessionId = sessionId, includeFullScreenIntent = true)
+            if (!startedAsForeground) {
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        WAKEUP_NOTIFICATION_ID,
+                        activeNotification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } catch (_: IllegalStateException) {
+                    val notificationManager =
+                        getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    notificationManager?.notify(WAKEUP_NOTIFICATION_ID, activeNotification)
+                }
+            } else {
+                ServiceCompat.startForeground(
+                    this,
+                    WAKEUP_NOTIFICATION_ID,
+                    activeNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            }
+        }
 
         activeSessionId = sessionId
         acquireWakeLock()
@@ -263,39 +288,50 @@ class WakeupAlarmService : Service() {
     }
 
     private fun startAlarmAudio() {
-        var player: MediaPlayer? = null
-        try {
-            val uri: Uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                ?: return
+        val candidateUris = listOfNotNull(
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        )
+        if (candidateUris.isEmpty()) {
+            return
+        }
 
-            val audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
 
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                .setAudioAttributes(audioAttributes)
-                .build()
-            audioManager?.requestAudioFocus(focusReq)
-            audioFocusRequest = focusReq
-
-            player = MediaPlayer().apply {
-                setAudioAttributes(audioAttributes)
-                setDataSource(this@WakeupAlarmService, uri)
-                isLooping = true
-                prepare()
-                start()
-            }
-            mediaPlayer = player
-        } catch (_: Exception) {
+        for (uri in candidateUris) {
+            var player: MediaPlayer? = null
             try {
-                player?.release()
+                player = MediaPlayer().apply {
+                    setAudioAttributes(audioAttributes)
+                    setDataSource(this@WakeupAlarmService, uri)
+                    isLooping = true
+                    prepare()
+                    start()
+                }
+                mediaPlayer = player
+
+                try {
+                    val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    val focusReq =
+                        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                            .setAudioAttributes(audioAttributes)
+                            .build()
+                    audioManager?.requestAudioFocus(focusReq)
+                    audioFocusRequest = focusReq
+                } catch (_: Exception) {
+                }
+                return
             } catch (_: Exception) {
+                try {
+                    player?.release()
+                } catch (_: Exception) {
+                }
+                mediaPlayer = null
             }
-            mediaPlayer = null
         }
     }
 

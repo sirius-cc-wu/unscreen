@@ -30,6 +30,9 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
             WakeupAlarmService.stop(context);
             return;
         }
+        if (!ACTION_SESSION_COMPLETED.equals(action)) {
+            return;
+        }
 
         // If app is currently foregrounded, live UI tick handles sensory feedback (ADR-001 INV-04)
         if (MainActivity.IS_FOREGROUNDED) {

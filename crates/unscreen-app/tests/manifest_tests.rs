@@ -29,6 +29,30 @@ fn get_manifest_content() -> String {
     fs::read_to_string(&manifest_path).expect("failed to read AndroidManifest.xml")
 }
 
+fn extract_component_block<'a>(content: &'a str, tag: &str, name_attr: &str) -> &'a str {
+    let name_needle = format!("android:name=\"{name_attr}\"");
+    let name_pos = content
+        .find(&name_needle)
+        .unwrap_or_else(|| panic!("Manifest must declare {name_needle}"));
+    let open_tag = format!("<{tag}");
+    let start = content[..name_pos]
+        .rfind(&open_tag)
+        .unwrap_or_else(|| panic!("Manifest missing opening <{tag} for {name_attr}"));
+    let first_gt = content[start..]
+        .find('>')
+        .unwrap_or_else(|| panic!("Manifest missing '>' for <{tag} {name_attr}"));
+    let end = if content[start..start + first_gt].ends_with('/') {
+        start + first_gt + 1
+    } else {
+        let close_tag = format!("</{tag}>");
+        let close_pos = content[start..]
+            .find(&close_tag)
+            .unwrap_or_else(|| panic!("Manifest missing closing </{tag}> for {name_attr}"));
+        start + close_pos + close_tag.len()
+    };
+    &content[start..end]
+}
+
 #[test]
 fn test_ac_3_1_manifest_permissions_and_components() {
     let content = get_manifest_content();
@@ -63,27 +87,26 @@ fn test_ac_3_1_manifest_permissions_and_components() {
         "Manifest must declare android.permission.POST_NOTIFICATIONS"
     );
 
-    // 2. Component Registrations
+    // 2. Component Registrations (scoped per component element)
+    let main_activity_block =
+        extract_component_block(&content, "activity", "com.unscreen.MainActivity");
     assert!(
-        content.contains(".MainActivity") || content.contains("com.unscreen.MainActivity"),
-        "Manifest must register .MainActivity"
+        main_activity_block.contains("android:theme=\"@style/AppTheme\""),
+        "MainActivity must specify android:theme=\"@style/AppTheme\""
     );
     assert!(
-        content.contains("android:theme=\"@style/AppTheme\""),
-        "Manifest must specify android:theme=\"@style/AppTheme\""
-    );
-    assert!(
-        content.contains("android:launchMode=\"singleTask\""),
+        main_activity_block.contains("android:launchMode=\"singleTask\""),
         "MainActivity must specify android:launchMode=\"singleTask\""
     );
-
     assert!(
-        content.contains(".CompletionAlarmReceiver")
-            || content.contains("com.unscreen.CompletionAlarmReceiver"),
-        "Manifest must register .CompletionAlarmReceiver"
+        !main_activity_block.contains("showWhenLocked")
+            && !main_activity_block.contains("turnScreenOn"),
+        "MainActivity must not declare lock-screen wakeup attributes"
     );
+
+    let receiver_block = extract_component_block(&content, "receiver", ".CompletionAlarmReceiver");
     assert!(
-        content.contains("android:exported=\"false\""),
+        receiver_block.contains("android:exported=\"false\""),
         "CompletionAlarmReceiver must have android:exported=\"false\""
     );
 
@@ -96,18 +119,21 @@ fn test_ac_3_1_manifest_permissions_and_components() {
         assert!(content.contains(perm), "Manifest must declare {perm}");
     }
 
+    let service_block = extract_component_block(&content, "service", ".WakeupAlarmService");
     assert!(
-        content.contains("android:name=\".WakeupAlarmService\""),
-        "Manifest must register .WakeupAlarmService"
+        service_block.contains("android:exported=\"false\""),
+        "WakeupAlarmService must have android:exported=\"false\""
     );
     assert!(
-        content.contains("android:foregroundServiceType=\"mediaPlayback\""),
+        service_block.contains("android:foregroundServiceType=\"mediaPlayback\""),
         "WakeupAlarmService must declare foregroundServiceType=\"mediaPlayback\""
     );
 
+    let wakeup_activity_block =
+        extract_component_block(&content, "activity", ".WakeupAlarmActivity");
     assert!(
-        content.contains("android:name=\".WakeupAlarmActivity\""),
-        "Manifest must register .WakeupAlarmActivity"
+        wakeup_activity_block.contains("android:exported=\"false\""),
+        "WakeupAlarmActivity must have android:exported=\"false\""
     );
     for attr in [
         "android:excludeFromRecents=\"true\"",
@@ -118,7 +144,7 @@ fn test_ac_3_1_manifest_permissions_and_components() {
         "android:theme=\"@style/WakeupAlarmTheme\"",
     ] {
         assert!(
-            content.contains(attr),
+            wakeup_activity_block.contains(attr),
             "WakeupAlarmActivity must declare {attr}"
         );
     }
@@ -233,12 +259,14 @@ fn test_s5_manifest_launcher_categories_and_queries() {
     let content = get_manifest_content();
 
     // MainActivity launcher categories (ADR-004)
+    let main_activity_block =
+        extract_component_block(&content, "activity", "com.unscreen.MainActivity");
     assert!(
-        content.contains("android.intent.category.HOME"),
+        main_activity_block.contains("android.intent.category.HOME"),
         "MainActivity must declare android.intent.category.HOME"
     );
     assert!(
-        content.contains("android.intent.category.DEFAULT"),
+        main_activity_block.contains("android.intent.category.DEFAULT"),
         "MainActivity must declare android.intent.category.DEFAULT"
     );
 

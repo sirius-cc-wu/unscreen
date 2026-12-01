@@ -3,8 +3,8 @@ use tempfile::{tempdir, TempDir};
 use unscreen_app::coordinator::{CoordinatorError, SessionCoordinator};
 use unscreen_app::platform::DesktopMockPlatform;
 use unscreen_core::{
-    CompletionAlarmMode, DurationPreset, JsonStore, LauncherNavEvent, SessionRestoreResult,
-    SessionState, SessionTickResult,
+    CompletionAlarmMode, DurationPreset, JsonStore, SessionRestoreResult, SessionState,
+    SessionTickResult,
 };
 
 struct WakeUpTestFixture {
@@ -336,6 +336,4 @@ fn test_w9_seven_hours_sleep_session_and_hour_boundary() {
         *fx.platform.wakeup_alarm_started.lock().unwrap(),
         vec![1_000_000_000]
     );
-    // Keep clippy clean with LauncherNavEvent unused check avoided
-    assert!(!fx.coord.should_apply_nav_event(LauncherNavEvent::Resume));
 }
