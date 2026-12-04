@@ -49,8 +49,12 @@ fn test_build_gradle_persistent_release_signing_config() {
         "android/app/build.gradle must fail closed with GradleException when required signing credentials or keystore file are missing"
     );
     assert!(
-        gradle.contains(".exists()"),
-        "android/app/build.gradle must verify keystore file existence when release signing is configured"
+        gradle.contains(".isFile()"),
+        "android/app/build.gradle must verify keystore is a regular file when release signing is configured"
+    );
+    assert!(
+        gradle.contains("hasAnyReleaseSigning") && gradle.contains(".any"),
+        "android/app/build.gradle must fail closed when only a partial subset of release signing credentials is set"
     );
 
     let has_unconditional_debug_signing = gradle
@@ -95,12 +99,22 @@ fn test_ci_workflow_release_signing_and_cleanup() {
         "GITHUB_ENV",
         "if: always()",
         "rm -f",
+        "umask 077",
+        "[ -s \"$RUNNER_TEMP/unscreen-release.p12\" ]",
     ] {
         assert!(
             build_android_job.contains(required),
             "ci.yml build-android job must contain `{required}`"
         );
     }
+
+    assert_eq!(
+        build_android_job
+            .matches("REQUIRE_RELEASE_SIGNING:")
+            .count(),
+        1,
+        "ci.yml build-android job must define REQUIRE_RELEASE_SIGNING once at the job env level"
+    );
 }
 
 #[test]
