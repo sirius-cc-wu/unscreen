@@ -24,10 +24,39 @@ android {
         jvmTarget = '17'
     }
 
+    def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    def keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    def keyAliasVal = System.getenv("ANDROID_KEY_ALIAS")
+    def keyPasswordVal = System.getenv("ANDROID_KEY_PASSWORD")
+    def requireReleaseSigning = System.getenv("REQUIRE_RELEASE_SIGNING") == "true"
+
+    def hasReleaseSigning = [keystorePath, keystorePassword, keyAliasVal, keyPasswordVal].every {
+        it != null && !it.trim().isEmpty()
+    }
+
+    if (requireReleaseSigning && !hasReleaseSigning) {
+        throw new GradleException("Release signing credentials are required when REQUIRE_RELEASE_SIGNING=true (ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD).")
+    }
+
+    if (hasReleaseSigning && !file(keystorePath).exists()) {
+        throw new GradleException("Release keystore file not found at ANDROID_KEYSTORE_PATH: ${keystorePath}")
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(keystorePath)
+                storePassword keystorePassword
+                keyAlias keyAliasVal
+                keyPassword keyPasswordVal
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
     }
 
