@@ -337,3 +337,75 @@ fn test_w9_seven_hours_sleep_session_and_hour_boundary() {
         vec![1_000_000_000]
     );
 }
+
+#[test]
+fn test_aw4_oc_w1_full_screen_intent_permission_prompt_gating() {
+    let mut fx = WakeUpTestFixture::new();
+    fx.coord
+        .start_session(DurationPreset::TwentyMinutes, 1_000_000)
+        .expect("start session");
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        0
+    );
+
+    // Idempotent false no-op must not prompt
+    fx.coord.set_wake_up_alarm(false).expect("noop false");
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        0
+    );
+
+    // Failed schedule_completion_alarm rollback must not prompt
+    fx.platform.set_fail_next_alarms(1);
+    let schedule_err = fx.coord.set_wake_up_alarm(true);
+    assert!(matches!(schedule_err, Err(CoordinatorError::Platform(_))));
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        0
+    );
+
+    // Failed save_active rollback must not prompt
+    let store_path = fx.store.base_dir().to_path_buf();
+    let hidden_path = fx._tmp.path().join("store_hidden_prompt_test");
+    std::fs::rename(&store_path, &hidden_path).expect("rename store out of way");
+    let storage_err = fx.coord.set_wake_up_alarm(true);
+    std::fs::rename(&hidden_path, &store_path).expect("restore store");
+    assert!(matches!(storage_err, Err(CoordinatorError::Storage(_))));
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        0
+    );
+
+    // Successful false -> true transition prompts exactly once
+    fx.coord.set_wake_up_alarm(true).expect("enable wake-up");
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        1
+    );
+
+    // Idempotent true -> true no-op must not prompt again
+    fx.coord.set_wake_up_alarm(true).expect("noop true");
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        1
+    );
+
+    // restore_on_launch restoring wake_up_alarm == true must not prompt
+    let mut restarted = fx.restart();
+    match restarted.restore_on_launch(1500).expect("restore resumed") {
+        SessionRestoreResult::Resumed(resumed) => assert!(resumed.wake_up_alarm),
+        other => panic!("expected Resumed, got {other:?}"),
+    }
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        1
+    );
+
+    // Disabling wake-up (true -> false) must not prompt
+    restarted.set_wake_up_alarm(false).expect("disable wake-up");
+    assert_eq!(
+        *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
+        1
+    );
+}

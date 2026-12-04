@@ -170,6 +170,9 @@ impl SessionCoordinator {
         }
 
         self.active_session = Some(updated);
+        if enabled {
+            self.platform.ensure_full_screen_intent_permission();
+        }
         Ok(())
     }
 

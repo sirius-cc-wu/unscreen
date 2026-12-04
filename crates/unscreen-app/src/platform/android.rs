@@ -535,6 +535,103 @@ impl PlatformServices for AndroidPlatformServices {
         .map_err(|e| PlatformError::Alarm(format!("stop_wakeup_alarm: {e}")))
     }
 
+    /// Best-effort check on Android 14+ (API 34+) to open full-screen intent settings if not yet granted.
+    fn ensure_full_screen_intent_permission(&self) {
+        let _ = with_env_and_context(|env, context| {
+            let build_version_class = jcall(env, |e| e.find_class("android/os/Build$VERSION"))?;
+            let sdk_int = jcall(env, |e| {
+                e.get_static_field(&build_version_class, "SDK_INT", "I")
+            })?
+            .i()?;
+            if sdk_int < 34 {
+                return Ok(());
+            }
+
+            let notification_service_str = jcall(env, |e| e.new_string("notification"))?;
+            let notification_manager = jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&notification_service_str.into())],
+                )
+            })?
+            .l()?;
+            if notification_manager.as_raw().is_null() {
+                return Ok(());
+            }
+
+            let can_use = jcall(env, |e| {
+                e.call_method(&notification_manager, "canUseFullScreenIntent", "()Z", &[])
+            })?
+            .z()?;
+            if can_use {
+                return Ok(());
+            }
+
+            let pkg_obj = jcall(env, |e| {
+                e.call_method(context, "getPackageName", "()Ljava/lang/String;", &[])
+            })?
+            .l()?;
+            if pkg_obj.as_raw().is_null() {
+                return Ok(());
+            }
+            let pkg_jstr: jni::objects::JString = pkg_obj.into();
+            let package_name: String = jcall(env, |e| e.get_string(&pkg_jstr))?.into();
+            if package_name.is_empty() {
+                return Ok(());
+            }
+
+            let uri_class = jcall(env, |e| e.find_class("android/net/Uri"))?;
+            let uri_str = jcall(env, |e| e.new_string(format!("package:{package_name}")))?;
+            let uri = jcall(env, |e| {
+                e.call_static_method(
+                    &uri_class,
+                    "parse",
+                    "(Ljava/lang/String;)Landroid/net/Uri;",
+                    &[JValue::Object(&uri_str.into())],
+                )
+            })?
+            .l()?;
+            if uri.as_raw().is_null() {
+                return Ok(());
+            }
+
+            let intent_class = jcall(env, |e| e.find_class("android/content/Intent"))?;
+            let action_str = jcall(env, |e| {
+                e.new_string("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT")
+            })?;
+            let intent = jcall(env, |e| {
+                e.new_object(
+                    &intent_class,
+                    "(Ljava/lang/String;Landroid/net/Uri;)V",
+                    &[JValue::Object(&action_str.into()), JValue::Object(&uri)],
+                )
+            })?;
+
+            // Intent.FLAG_ACTIVITY_NEW_TASK (0x10000000) is required when starting an Activity from ApplicationContext.
+            let _ = jcall(env, |e| {
+                e.call_method(
+                    &intent,
+                    "addFlags",
+                    "(I)Landroid/content/Intent;",
+                    &[JValue::Int(0x10000000i32)],
+                )
+            })?;
+
+            jcall(env, |e| {
+                e.call_method(
+                    context,
+                    "startActivity",
+                    "(Landroid/content/Intent;)V",
+                    &[JValue::Object(&intent)],
+                )
+            })?;
+
+            Ok(())
+        });
+    }
+
     /// Cancels scheduled completion alarm using `PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE`.
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {

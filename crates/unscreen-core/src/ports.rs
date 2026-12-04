@@ -71,6 +71,9 @@ pub trait PlatformServices: Send + Sync {
         Ok(())
     }
 
+    /// Best-effort check on Android 14+ (API 34+) to open full-screen intent settings if not yet granted.
+    fn ensure_full_screen_intent_permission(&self) {}
+
     /// Cancels any currently scheduled completion alarm.
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError>;
 
@@ -122,6 +125,7 @@ pub struct MockPlatformServices {
     pub notification_cancel_count: Mutex<usize>,
     pub wakeup_alarm_started: Mutex<Vec<SessionId>>,
     pub wakeup_alarm_stop_count: Mutex<usize>,
+    pub full_screen_intent_prompt_count: Mutex<usize>,
     pub fail_alarm: Mutex<bool>,
     pub fail_next_alarms: Mutex<usize>,
     pub fail_wakeup_alarm: Mutex<bool>,
@@ -143,6 +147,7 @@ impl Default for MockPlatformServices {
             notification_cancel_count: Mutex::new(0),
             wakeup_alarm_started: Mutex::new(Vec::new()),
             wakeup_alarm_stop_count: Mutex::new(0),
+            full_screen_intent_prompt_count: Mutex::new(0),
             fail_alarm: Mutex::new(false),
             fail_next_alarms: Mutex::new(0),
             fail_wakeup_alarm: Mutex::new(false),
@@ -252,6 +257,10 @@ impl PlatformServices for MockPlatformServices {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
+    }
+
+    fn ensure_full_screen_intent_permission(&self) {
+        *self.full_screen_intent_prompt_count.lock().unwrap() += 1;
     }
 
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError> {
