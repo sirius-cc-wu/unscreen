@@ -5,8 +5,8 @@ use unscreen_app::coordinator::{CoordinatorError, SessionCoordinator, ViewRoute,
 use unscreen_app::platform::DesktopMockPlatform;
 use unscreen_app::NavCoordinatorHost;
 use unscreen_core::{
-    AppPolicy, DurationPreset, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent,
-    PlatformError, SessionRestoreResult, SessionState, SessionTickResult,
+    AppPolicy, CompletionAlarmMode, DurationPreset, InstalledApp, JsonStore, LauncherConfig,
+    LauncherNavEvent, PlatformError, SessionRestoreResult, SessionState, SessionTickResult,
 };
 
 #[test]
@@ -28,7 +28,7 @@ fn test_ac_2_2_start_tick_restore_complete_idempotent() {
     // Verify alarm scheduled
     let alarms = platform.scheduled_alarms.lock().unwrap().clone();
     assert_eq!(alarms.len(), 1);
-    assert_eq!(alarms[0], (1_000_000, 2200));
+    assert_eq!(alarms[0], (1_000_000, 2200, CompletionAlarmMode::Gentle));
     assert_eq!(*platform.notification_cancel_count.lock().unwrap(), 1);
 
     // Concurrency check: starting another session while active returns AlreadyActive

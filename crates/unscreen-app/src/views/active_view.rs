@@ -2,7 +2,7 @@
 
 use crate::components::FrictionDialog;
 use dioxus::prelude::*;
-use unscreen_core::{DurationPreset, InstalledApp};
+use unscreen_core::{format_countdown, DurationPreset, InstalledApp};
 
 fn render_app_launch_buttons(
     apps: Vec<InstalledApp>,
@@ -35,19 +35,30 @@ fn render_app_launch_buttons(
 pub fn ActiveSessionView(
     remaining_secs: u32,
     preset: DurationPreset,
+    wake_up_alarm: bool,
     work_apps: Vec<InstalledApp>,
     occasional_apps: Vec<InstalledApp>,
     show_occasional: bool,
     show_friction_dialog: bool,
+    on_toggle_wake_up: EventHandler<bool>,
     on_launch_app: EventHandler<InstalledApp>,
     on_toggle_occasional: EventHandler<bool>,
     on_toggle_friction: EventHandler<bool>,
     on_open_all_apps: EventHandler<()>,
     on_abandon: EventHandler<()>,
 ) -> Element {
-    let minutes = remaining_secs / 60;
-    let seconds = remaining_secs % 60;
-    let formatted_time = format!("{:02}:{:02}", minutes, seconds);
+    let formatted_time = format_countdown(remaining_secs);
+    let countdown_font_size = if remaining_secs >= 3600 {
+        "3.25rem"
+    } else {
+        "4rem"
+    };
+    let wake_up_label = if wake_up_alarm {
+        "Wake-Up: On"
+    } else {
+        "Wake-Up: Off"
+    };
+    let wake_up_color = if wake_up_alarm { "#ffffff" } else { "#666666" };
     let occasional_count = occasional_apps.len();
     let occasional_arrow = if show_occasional { "▾" } else { "▸" };
 
@@ -71,12 +82,17 @@ pub fn ActiveSessionView(
                 div {
                     style: "text-align: center;",
                     div {
-                        style: "font-size: 4rem; font-weight: 200; font-variant-numeric: tabular-nums; letter-spacing: -0.02em;",
+                        style: "font-size: {countdown_font_size}; font-weight: 200; font-variant-numeric: tabular-nums; letter-spacing: -0.02em;",
                         "{formatted_time}"
                     }
                     p {
                         style: "font-size: 0.85rem; color: #444444; margin-top: 12px;",
                         "Turn screen off to focus"
+                    }
+                    button {
+                        style: "background-color: #000000; color: {wake_up_color}; border: 1px solid #222222; border-radius: 16px; padding: 6px 14px; margin-top: 12px; font-size: 0.85rem; font-weight: 400; cursor: pointer;",
+                        onclick: move |_| on_toggle_wake_up.call(!wake_up_alarm),
+                        "{wake_up_label}"
                     }
                 }
 

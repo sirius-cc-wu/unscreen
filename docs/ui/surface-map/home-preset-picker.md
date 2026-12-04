@@ -1,7 +1,7 @@
 # Surface: `home-preset-picker`
 
 ## Sub-features
-- `HPP-1`: Focus preset buttons (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`) start a focus session.
+- `HPP-1`: Focus preset buttons (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`, `7h`) in a 2×4 grid start a focus session (`wake_up_alarm` defaults to `false`).
 - `HPP-2`: Footer navigation buttons (`Manage Apps`, `View History`).
 
 ## How to get to it (user POV)

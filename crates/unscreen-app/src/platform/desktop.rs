@@ -1,7 +1,9 @@
 //! Desktop platform adapter implementing PlatformServices for host execution.
 
 use chrono::TimeZone;
-use unscreen_core::{InstalledApp, PlatformError, PlatformServices, SessionId};
+use unscreen_core::{
+    CompletionAlarmMode, InstalledApp, PlatformError, PlatformServices, SessionId,
+};
 
 /// Desktop platform adapter implementing `PlatformServices`.
 #[derive(Debug, Default, Clone)]
@@ -18,7 +20,16 @@ impl PlatformServices for DesktopPlatformServices {
         &self,
         _session_id: SessionId,
         _target_epoch_secs: u64,
+        _mode: CompletionAlarmMode,
     ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn start_wakeup_alarm(&self, _session_id: SessionId) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn stop_wakeup_alarm(&self) -> Result<(), PlatformError> {
         Ok(())
     }
 

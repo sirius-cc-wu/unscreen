@@ -17,11 +17,12 @@ pub enum DurationPreset {
     SixtyMinutes,
     NinetyMinutes,
     OneHundredTwentyMinutes,
+    SevenHours,
 }
 
 impl DurationPreset {
     /// All available presets in ascending order of duration.
-    pub const ALL: [DurationPreset; 7] = [
+    pub const ALL: [DurationPreset; 8] = [
         DurationPreset::TenMinutes,
         DurationPreset::TwentyMinutes,
         DurationPreset::ThirtyMinutes,
@@ -29,6 +30,7 @@ impl DurationPreset {
         DurationPreset::SixtyMinutes,
         DurationPreset::NinetyMinutes,
         DurationPreset::OneHundredTwentyMinutes,
+        DurationPreset::SevenHours,
     ];
 
     /// Returns the target duration in seconds for this preset.
@@ -41,10 +43,11 @@ impl DurationPreset {
             Self::SixtyMinutes => 3600,
             Self::NinetyMinutes => 5400,
             Self::OneHundredTwentyMinutes => 7200,
+            Self::SevenHours => 25_200,
         }
     }
 
-    /// Returns the short label representation (e.g. "10m", "45m", "120m").
+    /// Returns the short label representation (e.g. "10m", "45m", "120m", "7h").
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::TenMinutes => "10m",
@@ -54,8 +57,17 @@ impl DurationPreset {
             Self::SixtyMinutes => "60m",
             Self::NinetyMinutes => "90m",
             Self::OneHundredTwentyMinutes => "120m",
+            Self::SevenHours => "7h",
         }
     }
+}
+
+/// Alert delivery contract when a focus session reaches countdown zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CompletionAlarmMode {
+    #[default]
+    Gentle,
+    WakeUp,
 }
 
 /// Discrete lifecycle states of a focus session.
@@ -75,6 +87,8 @@ pub struct FocusSession {
     pub target_end_epoch_secs: u64,
     pub last_known_remaining_secs: u32,
     pub state: SessionState,
+    #[serde(default)]
+    pub wake_up_alarm: bool,
 }
 
 impl FocusSession {
@@ -90,6 +104,16 @@ impl FocusSession {
             target_end_epoch_secs,
             last_known_remaining_secs,
             state: SessionState::Active,
+            wake_up_alarm: false,
+        }
+    }
+
+    /// Returns the completion alarm mode derived from `wake_up_alarm`.
+    pub fn alarm_mode(&self) -> CompletionAlarmMode {
+        if self.wake_up_alarm {
+            CompletionAlarmMode::WakeUp
+        } else {
+            CompletionAlarmMode::Gentle
         }
     }
 

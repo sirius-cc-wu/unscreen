@@ -14,9 +14,11 @@ pub use history::{
     aggregate_daily_totals, epoch_day_to_civil_date, epoch_secs_to_epoch_day,
     format_relative_epoch_day,
 };
+pub use math::{format_countdown, format_remaining_duration};
 pub use models::{
-    sort_installed_apps, AppPolicy, DailySummary, DurationPreset, FocusSession, InstalledApp,
-    LauncherConfig, SessionId, SessionLog, SessionRestoreResult, SessionState, SessionTickResult,
+    sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary, DurationPreset,
+    FocusSession, InstalledApp, LauncherConfig, SessionId, SessionLog, SessionRestoreResult,
+    SessionState, SessionTickResult,
 };
 pub use ports::{
     enqueue_nav_event, requeue_nav_event, LauncherNavEvent, MockPlatformServices, PlatformError,

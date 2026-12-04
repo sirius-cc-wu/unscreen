@@ -15,15 +15,43 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 
 public class CompletionAlarmReceiver extends BroadcastReceiver {
     public static final String CHANNEL_ID = "unscreen_completion_channel_v2";
     public static final int NOTIFICATION_ID = 1001;
+    public static final String ACTION_SESSION_COMPLETED = "com.unscreen.ACTION_SESSION_COMPLETED";
+    public static final String ACTION_STOP_WAKEUP_ALARM = "com.unscreen.ACTION_STOP_WAKEUP_ALARM";
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP_WAKEUP_ALARM.equals(action)) {
+            WakeupAlarmService.stop(context);
+            return;
+        }
+        if (!ACTION_SESSION_COMPLETED.equals(action)) {
+            return;
+        }
+
         // If app is currently foregrounded, live UI tick handles sensory feedback (ADR-001 INV-04)
         if (MainActivity.IS_FOREGROUNDED) {
+            return;
+        }
+
+        boolean wakeUpAlarm = intent != null && intent.getBooleanExtra("wake_up_alarm", false);
+        if (wakeUpAlarm) {
+            long sessionId = intent.getLongExtra(WakeupAlarmService.EXTRA_SESSION_ID, -1L);
+            if (sessionId == -1L
+                || sessionId == WakeupAlarmService.activeSessionId
+                || sessionId == WakeupAlarmService.lastStoppedSessionId) {
+                return;
+            }
+            Intent serviceIntent = new Intent(context, WakeupAlarmService.class);
+            serviceIntent.setAction(WakeupAlarmService.ACTION_START_WAKEUP_ALARM);
+            serviceIntent.putExtra(WakeupAlarmService.EXTRA_SESSION_ID, sessionId);
+            serviceIntent.putExtra(WakeupAlarmService.EXTRA_STARTED_AS_FOREGROUND, true);
+            ContextCompat.startForegroundService(context, serviceIntent);
             return;
         }
 
