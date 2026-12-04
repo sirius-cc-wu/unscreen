@@ -252,10 +252,12 @@ class WakeupAlarmService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setSilent(true)
             .addAction(0, "Stop", stopPendingIntent)
 
         if (includeFullScreenIntent) {
+            // Omit setSilent(true): Android 15/16 VisualInterruptionDecisionProvider suppresses
+            // fullScreenIntent when setSilent(true) is set, and WAKEUP_CHANNEL_ID already
+            // configures setSound(null, null) and enableVibration(false).
             val fullScreenIntent = Intent(this, WakeupAlarmActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(EXTRA_SESSION_ID, sessionId)
@@ -268,6 +270,8 @@ class WakeupAlarmService : Service() {
             )
             builder.setContentIntent(fullScreenPendingIntent)
             builder.setFullScreenIntent(fullScreenPendingIntent, true)
+        } else {
+            builder.setSilent(true)
         }
 
         return builder.build()
