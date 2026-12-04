@@ -3,17 +3,18 @@ type: "Architecture Decision"
 title: "ADR-007: Per-Session Wake-Up Alarm Architecture and 7h Sleep Preset"
 description: "Schedule wake-up sessions via AlarmManager.setAlarmClock(), isolate lock-screen ringing in a native mediaPlayback WakeupAlarmService and WakeupAlarmActivity, keep JNI bootstrap-safe, and model CompletionAlarmMode and DurationPreset::SevenHours in unscreen-core."
 id: "ADR-007"
-status: "proposed"
+status: "accepted"
 date: "2026-12-01"
 supersedes: ""
 superseded_by: ""
 tags: [architecture, decision, rust, dioxus, android, wakeup-alarm, focus]
 generated: { by: "agent/thinker", at: "2026-12-01T04:21:00+08:00" }
+verified: { by: "operator:sirius + process:gate3-device", at: "2026-12-04T23:28:54+08:00" }
 ---
 
 # ADR-007: Per-Session Wake-Up Alarm Architecture and 7h Sleep Preset
 
-Status: proposed
+Status: accepted
 
 Date: 2026-12-01
 
@@ -50,9 +51,9 @@ Reason: Pure domain modeling keeps `unscreen-core` zero-NDK and host-testable wh
 
 ## Consequences
 
-- Android requires `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, and `USE_FULL_SCREEN_INTENT` permissions; on Android 14+ (`SDK_INT >= 34`), sideloaded APKs start with `USE_FULL_SCREEN_INTENT` runtime appop unset, so enabling `Wake-Up: On` checks `NotificationManager.canUseFullScreenIntent()` and opens `Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT` for one-time grant. If `canUseFullScreenIntent()` remains denied, the silent ongoing `CATEGORY_ALARM` notification with `"Stop"` remains active, and if `POST_NOTIFICATIONS` is denied, opening `MainActivity` launches `WakeupAlarmActivity` immediately while ringing.
+- Android requires `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, and `USE_FULL_SCREEN_INTENT` permissions; on Android 14+ (`SDK_INT >= 34`), sideloaded APKs start with `USE_FULL_SCREEN_INTENT` runtime appop unset, so enabling `Wake-Up: On` checks `NotificationManager.canUseFullScreenIntent()` and opens `Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT` if needed. If `canUseFullScreenIntent()` remains denied, the channel-silenced ongoing `CATEGORY_ALARM` notification with `"Stop"` remains active, and if `POST_NOTIFICATIONS` is denied, opening `MainActivity` launches `WakeupAlarmActivity` immediately while ringing.
 - `MockPlatformServices` and `DesktopPlatformServices` implement the updated `PlatformServices` signatures so all existing host tests compile and verify alarm mode switching and rollback deterministically.
-- `ADR-007` remains `proposed` until the Builder implementation and Gate 2/Gate 3 verification confirm the live Android behavior.
+- Accepted following Gate 2 qualification (`VERIFIED`) and Gate 3 live Android 16 (`SH-M27`) verification, including the Option A Settings deep-link check, the live `10m` background wake-up ring, automatic lock-screen `WakeupAlarmActivity` wake-up, Back-navigation lock, and `"Stop"` teardown test (see [qualification-wakeup-alarm.md](../verification/qualification-wakeup-alarm.md)).
 
 ## Trace
 
