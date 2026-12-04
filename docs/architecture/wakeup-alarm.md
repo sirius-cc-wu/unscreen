@@ -129,9 +129,11 @@ sequenceDiagram
 
 - Example: Inspecting `AndroidManifest.xml` verifies `foregroundServiceType="mediaPlayback"` on `.WakeupAlarmService`, `showWhenLocked="true"` on `.WakeupAlarmActivity`, and zero `INTERNET`, `ACCESS_NETWORK_STATE`, or `ACCESS_WIFI_STATE` permissions.
 
-### AW4. Lock-Screen UI Isolation & `POST_NOTIFICATIONS` Denial Recovery
+### AW4. Lock-Screen UI Isolation & `POST_NOTIFICATIONS` / Full-Screen Intent Recovery
 
 `MainActivity` must never enable `showWhenLocked` or `turnScreenOn`. Only `WakeupAlarmActivity` may render over the lock screen using `setShowWhenLocked(true)`, `setTurnScreenOn(true)`, and `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON`, and must **never** call `KeyguardManager.requestDismissKeyguard(...)`. `WakeupAlarmActivity` must present pure `#000000` text-only `"Focus Complete"` status with a single `"Stop"` action, zero snooze controls, and Back navigation disabled while active. In `MainActivity.onResume()`, if `WakeupAlarmService.isRinging()`, `MainActivity` must immediately launch `WakeupAlarmActivity` so `"Stop"` remains reachable even when `POST_NOTIFICATIONS` or `fullScreenIntent` is denied.
+
+On Android 14+ (`Build.VERSION.SDK_INT >= 34`), when enabling `Wake-Up: On`, `AndroidPlatformServices::ensure_full_screen_intent_permission()` must check `NotificationManager.canUseFullScreenIntent()` and, if `false`, launch `Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT` (`"android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT"`) with data URI `"package:<packageName>"` and `Intent.FLAG_ACTIVITY_NEW_TASK` using only Android framework JNI classes (`AW2`), failing open (best-effort) if the Settings activity is unavailable.
 
 - Example: When a `Wake-Up: On` session expires while locked, `WakeupAlarmActivity` wakes the screen showing `"Focus Complete"` and `"Stop"` on `#000000` without dismissing the keyguard; pressing Back does not hide it, tapping `"Stop"` finishes `WakeupAlarmActivity` without exposing launcher controls, and opening `MainActivity` while ringing launches `WakeupAlarmActivity` even if notifications were denied.
 
@@ -195,12 +197,14 @@ pub trait PlatformServices: Send + Sync {
     ) -> Result<(), PlatformError>;
     fn start_wakeup_alarm(&self, _session_id: SessionId) -> Result<(), PlatformError> { Ok(()) }
     fn stop_wakeup_alarm(&self) -> Result<(), PlatformError> { Ok(()) }
+    fn ensure_full_screen_intent_permission(&self) {}
     // existing cancel_completion_alarm, trigger_haptic, play_completion_sound, cancel_notification, ...
 }
 // MockPlatformServices additions:
 //   pub scheduled_alarms: Mutex<Vec<(SessionId, u64, CompletionAlarmMode)>>,
 //   pub wakeup_alarm_started: Mutex<Vec<SessionId>>,
 //   pub wakeup_alarm_stop_count: Mutex<usize>,
+//   pub full_screen_intent_prompt_count: Mutex<usize>,
 //   pub fail_wakeup_alarm: Mutex<bool>,
 
 // crates/unscreen-app/src/coordinator.rs
@@ -219,6 +223,7 @@ pub trait PlatformServices: Send + Sync {
 | Notification `"Stop"` -> `CompletionAlarmReceiver` | `com.unscreen.CompletionAlarmReceiver` (`getBroadcast`) | `"com.unscreen.ACTION_STOP_WAKEUP_ALARM"` | — | Request code `1003` |
 | Ongoing Notification `fullScreenIntent` & `contentIntent` -> `WakeupAlarmActivity` | `com.unscreen.WakeupAlarmActivity` (`getActivity`) | default activity | `"session_id": Long` | Request code `1005` |
 | 300s Auto-Silence Fallback -> `NotificationManager` | `unscreen_completion_channel_v2` (`setSilent(true)`) | opens `MainActivity` | — | Notif ID `1001` |
+| Rust `ensure_full_screen_intent_permission` -> Android Settings | Settings full-screen intent screen (`startActivity`, `FLAG_ACTIVITY_NEW_TASK`, API 34+ only when `!canUseFullScreenIntent()`) | `"android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT"` | Data URI `"package:<packageName>"` | — |
 
 ### Operation Contracts
 
@@ -227,7 +232,8 @@ pub trait PlatformServices: Send + Sync {
 - If `session.wake_up_alarm == enabled`, must return `Ok(())` as an idempotent no-op.
 - Otherwise must compute `prev_mode = session.alarm_mode()` and `new_mode = if enabled { WakeUp } else { Gentle }`, and call `self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs, new_mode)`. If that returns `Err(e)`, must attempt best-effort rollback `let _ = self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs, prev_mode);`, keep `self.active_session` unchanged, and return `Err(CoordinatorError::Platform(e))`.
 - Once rescheduling succeeds, must clone the session with `updated.wake_up_alarm = enabled` and call `self.store.save_active(&updated)`. If `save_active` fails, must roll back the OS alarm via `let _ = self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs, prev_mode);` without mutating `self.active_session` and return `Err(CoordinatorError::Storage(_))`.
-- Example: Calling `set_wake_up_alarm(true)` during a `7h` session schedules `(id, target_end, CompletionAlarmMode::WakeUp)` and saves `wake_up_alarm: true` in `active_session.json`; if scheduling or saving fails, best-effort rollback restores `Gentle` and leaves `wake_up_alarm == false`.
+- After `save_active(&updated)` succeeds and `self.active_session = Some(updated)` is committed, if `enabled == true`, `set_wake_up_alarm` must invoke `self.platform.ensure_full_screen_intent_permission()` (best-effort; never called on idempotent no-op, `enabled == false`, scheduling/storage errors, or `restore_on_launch`).
+- Example: Calling `set_wake_up_alarm(true)` during a `7h` session schedules `(id, target_end, CompletionAlarmMode::WakeUp)`, saves `wake_up_alarm: true` in `active_session.json`, and invokes `ensure_full_screen_intent_permission()`; if scheduling or saving fails, best-effort rollback restores `Gentle`, leaves `wake_up_alarm == false`, and skips `ensure_full_screen_intent_permission()`.
 
 #### `OC-W2`: `SessionCoordinator::start_session` & `restore_on_launch` Alarm-Mode Propagation
 - `start_session` must initialize `FocusSession` with `wake_up_alarm = false` and schedule `CompletionAlarmMode::Gentle`.
