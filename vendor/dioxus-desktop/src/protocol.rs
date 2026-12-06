@@ -1,5 +1,5 @@
 use crate::document::NATIVE_EVAL_JS;
-use crate::edits::parse_ack_seq;
+use crate::edits::{parse_ack_seq, EDIT_ACK_HEADER, EDIT_SEQ_HEADER};
 use crate::{assets::*, webview::WebviewEdits};
 use dioxus_interpreter_js::unified_bindings::SLEDGEHAMMER_JS;
 use dioxus_interpreter_js::NATIVE_JS;
@@ -49,7 +49,12 @@ pub(super) fn desktop_handler(
     // If the request is asking for edits (ie binary protocol streaming), do that
     let trimmed_uri = request.uri().path().trim_matches('/');
     if trimmed_uri == "__edits" {
-        let ack_seq = parse_ack_seq(request.uri().query());
+        let ack_seq = parse_ack_seq(
+            request
+                .headers()
+                .get(EDIT_ACK_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        );
         return edit_state.wry_queue.handle_request(ack_seq, responder);
     }
 
@@ -308,13 +313,14 @@ fn module_loader(root_id: &str, headless: bool) -> String {
             this.__unscreenRequestStartedAt = performance.now();
             const controller = new AbortController();
             this.__unscreenAbortController = controller;
-            const reqUrl = this.__unscreenLastAppliedSeq > 0
-                ? `${{this.editsPath}}?ack=${{this.__unscreenLastAppliedSeq}}`
-                : this.editsPath;
+            const fetchOptions = {{ signal: controller.signal, cache: "no-store" }};
+            if (this.__unscreenLastAppliedSeq > 0) {{
+                fetchOptions.headers = {{ "{EDIT_ACK_HEADER}": String(this.__unscreenLastAppliedSeq) }};
+            }}
 
-            fetch(new Request(reqUrl), {{ signal: controller.signal, cache: "no-store" }})
+            fetch(new Request(this.editsPath, fetchOptions))
                 .then((response) => {{
-                    const editSeq = parseInt(response.headers.get("x-dioxus-edit-seq") || "0", 10) || 0;
+                    const editSeq = parseInt(response.headers.get("{EDIT_SEQ_HEADER}") || "0", 10) || 0;
                     return response.arrayBuffer().then((bytes) => ({{ editSeq, bytes }}));
                 }})
                 .then(({{ editSeq, bytes }}) => {{
