@@ -63,8 +63,8 @@ class MainActivity : WryActivity() {
     override fun onPause() {
         IS_FOREGROUNDED = false
         nativeSetForeground(false)
-        webViewRef?.onPause()
         super.onPause()
+        webViewRef?.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
