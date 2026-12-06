@@ -1,4 +1,5 @@
 use crate::document::NATIVE_EVAL_JS;
+use crate::edits::parse_ack_seq;
 use crate::{assets::*, webview::WebviewEdits};
 use dioxus_interpreter_js::unified_bindings::SLEDGEHAMMER_JS;
 use dioxus_interpreter_js::NATIVE_JS;
@@ -48,7 +49,8 @@ pub(super) fn desktop_handler(
     // If the request is asking for edits (ie binary protocol streaming), do that
     let trimmed_uri = request.uri().path().trim_matches('/');
     if trimmed_uri == "__edits" {
-        return edit_state.wry_queue.handle_request(responder);
+        let ack_seq = parse_ack_seq(request.uri().query());
+        return edit_state.wry_queue.handle_request(ack_seq, responder);
     }
 
     // If the request is asking for an event response, do that
@@ -189,6 +191,7 @@ fn module_loader(root_id: &str, headless: bool) -> String {
         NativeInterpreter.prototype.__unscreenInitialized = false;
         NativeInterpreter.prototype.__unscreenRequestInFlight = false;
         NativeInterpreter.prototype.__unscreenRequestSeq = 0;
+        NativeInterpreter.prototype.__unscreenLastAppliedSeq = 0;
         NativeInterpreter.prototype.__unscreenAbortController = null;
         NativeInterpreter.prototype.__unscreenParkedBeforeHide = false;
         NativeInterpreter.prototype.__unscreenRequestStartedAt = 0;
@@ -197,20 +200,42 @@ fn module_loader(root_id: &str, headless: bool) -> String {
         NativeInterpreter.prototype.__unscreenRafPending = false;
         NativeInterpreter.prototype.__unscreenRafFallbackTimer = null;
 
-        NativeInterpreter.prototype.enqueueBytes = function(bytes) {{
+        NativeInterpreter.prototype.enqueueBytes = function(entry) {{
+            if (!entry) return;
+            const item = typeof entry === "object" && "bytes" in entry
+                ? entry
+                : {{ seq: 0, bytes: entry }};
+            const seq = typeof item.seq === "number" ? item.seq : 0;
+            const bytes = item.bytes;
             if (!bytes || bytes.byteLength === 0) return;
+            if (seq > 0 && seq <= this.__unscreenLastAppliedSeq) return;
             if (!Array.isArray(this.queuedBytes)) {{
                 this.queuedBytes = [];
             }}
-            this.queuedBytes.push(bytes);
+            if (seq > 0 && this.queuedBytes.some((q) => q && q.seq === seq)) return;
+            this.queuedBytes.push({{ seq, bytes }});
         }};
 
         NativeInterpreter.prototype.flushQueuedBytes = function() {{
             const byteArray = Array.isArray(this.queuedBytes) ? this.queuedBytes : [];
             this.queuedBytes = [];
-            for (const bytes of byteArray) {{
-                if (bytes && bytes.byteLength > 0) {{
+            for (const entry of byteArray) {{
+                if (!entry) continue;
+                const item = typeof entry === "object" && "bytes" in entry
+                    ? entry
+                    : {{ seq: 0, bytes: entry }};
+                const seq = typeof item.seq === "number" ? item.seq : 0;
+                const bytes = item.bytes;
+                if (!bytes || bytes.byteLength === 0) continue;
+                if (seq > 0 && seq <= this.__unscreenLastAppliedSeq) continue;
+                try {{
                     this.run_from_bytes(bytes);
+                }} catch (err) {{
+                    console.error("[unscreen] run_from_bytes failed for seq=" + seq, err);
+                    break;
+                }}
+                if (seq > this.__unscreenLastAppliedSeq) {{
+                    this.__unscreenLastAppliedSeq = seq;
                 }}
             }}
         }};
@@ -230,11 +255,11 @@ fn module_loader(root_id: &str, headless: bool) -> String {
             }}
         }};
 
-        NativeInterpreter.prototype.rafEdits = function(headless, bytes) {{
+        NativeInterpreter.prototype.rafEdits = function(headless, entry) {{
             if (typeof headless === "boolean") {{
                 this.headless = headless;
             }}
-            this.enqueueBytes(bytes);
+            this.enqueueBytes(entry);
             if (this.headless) {{
                 this.completeFrameFlush();
                 return;
@@ -263,13 +288,23 @@ fn module_loader(root_id: &str, headless: bool) -> String {
             this.__unscreenRequestStartedAt = performance.now();
             const controller = new AbortController();
             this.__unscreenAbortController = controller;
+            const reqUrl = this.__unscreenLastAppliedSeq > 0
+                ? `${{this.editsPath}}?ack=${{this.__unscreenLastAppliedSeq}}`
+                : this.editsPath;
 
-            fetch(new Request(this.editsPath), {{ signal: controller.signal }})
-                .then((response) => response.arrayBuffer())
-                .then((bytes) => {{
+            fetch(new Request(reqUrl), {{ signal: controller.signal, cache: "no-store" }})
+                .then((response) => {{
+                    const editSeq = parseInt(response.headers.get("x-dioxus-edit-seq") || "0", 10) || 0;
+                    return response.arrayBuffer().then((bytes) => ({{ editSeq, bytes }}));
+                }})
+                .then(({{ editSeq, bytes }}) => {{
                     if (seq !== this.__unscreenRequestSeq) {{
-                        if (bytes && bytes.byteLength > 0) {{
-                            this.enqueueBytes(bytes);
+                        if (
+                            bytes &&
+                            bytes.byteLength > 0 &&
+                            !(editSeq > 0 && editSeq <= this.__unscreenLastAppliedSeq)
+                        ) {{
+                            this.enqueueBytes({{ seq: editSeq, bytes }});
                             if (this.headless) {{
                                 this.completeFrameFlush();
                             }} else if (!this.__unscreenRafPending) {{
@@ -297,7 +332,14 @@ fn module_loader(root_id: &str, headless: bool) -> String {
                         return;
                     }}
 
-                    this.rafEdits(this.headless, bytes);
+                    if (editSeq > 0 && editSeq <= this.__unscreenLastAppliedSeq) {{
+                        if (document.visibilityState !== "hidden") {{
+                            this.waitForRequest(this.headless);
+                        }}
+                        return;
+                    }}
+
+                    this.rafEdits(this.headless, {{ seq: editSeq, bytes }});
                 }})
                 .catch(() => {{
                     if (seq !== this.__unscreenRequestSeq) {{
