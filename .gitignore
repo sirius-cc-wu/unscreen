@@ -6,4 +6,7 @@ dist/
 local.properties
 *.apk
 *.aab
+*.p12
+*.jks
+*.keystore
 android/app/src/main/jniLibs/
