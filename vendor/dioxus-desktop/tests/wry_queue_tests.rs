@@ -524,6 +524,105 @@ fn baseline_send_edits_without_mutations_delivers_header_frame_and_recovers_on_a
 }
 
 #[test]
+fn ack_while_suspended_retires_inflight_without_popping_queued_edits() {
+    // Case 1: Queued-edit case — ACK while suspended retires in-flight seq=1, responds noop,
+    // preserves queued seq=2, and delivers seq=2 directly after handle_resumed().
+    let (wakes, waker) = CounterWaker::new_waker();
+    let mut cx = Context::from_waker(&waker);
+    let queue = WryQueue::<TestResponder>::default();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+
+    queue.handle_request(None, capturing_responder(captured.clone()));
+    send_real_edit(&queue, "inflight-seq-1", 14);
+    queue.handle_suspended();
+    assert!(queue.is_suspended());
+    send_real_edit(&queue, "queued-seq-2", 15);
+
+    queue.handle_request(Some(1), capturing_responder(captured.clone()));
+    {
+        let log = captured.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].seq.as_deref(), Some("1"));
+        assert_edit_payload(&log[0].body, "inflight-seq-1");
+        assert!(log[1].body.is_empty());
+        assert_eq!(log[1].seq, None);
+        assert_eq!(log[1].cache_control.as_deref(), Some("no-store"));
+    }
+    assert_eq!(
+        queue.poll_edits_flushed(&mut cx),
+        EditsFlushStatus::Pending { needs_kick: false }
+    );
+    assert_eq!(wakes.count(), 0);
+
+    assert!(queue.handle_resumed());
+    assert!(!queue.is_suspended());
+    queue.handle_request(Some(1), capturing_responder(captured.clone()));
+    {
+        let log = captured.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2].seq.as_deref(), Some("2"));
+        assert_edit_payload(&log[2].body, "queued-seq-2");
+    }
+    assert_eq!(
+        queue.poll_edits_flushed(&mut cx),
+        EditsFlushStatus::Pending { needs_kick: false }
+    );
+
+    queue.handle_request(Some(2), capturing_responder(captured.clone()));
+    assert_eq!(wakes.count(), 2);
+    assert_eq!(
+        queue.poll_edits_flushed(&mut cx),
+        EditsFlushStatus::Ready {
+            recovered_stall: false,
+        }
+    );
+
+    // Case 2: Empty-queue case — ACK while suspended retires in-flight seq=1, responds noop,
+    // and handle_resumed() marks Ready immediately and wakes the registered waker without
+    // re-delivering seq=1.
+    let (wakes2, waker2) = CounterWaker::new_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    let queue2 = WryQueue::<TestResponder>::default();
+    let captured2 = Arc::new(Mutex::new(Vec::new()));
+
+    queue2.handle_request(None, capturing_responder(captured2.clone()));
+    send_real_edit(&queue2, "empty-queue-seq-1", 16);
+    queue2.handle_suspended();
+    assert!(queue2.is_suspended());
+    assert_eq!(
+        queue2.poll_edits_flushed(&mut cx2),
+        EditsFlushStatus::Pending { needs_kick: false }
+    );
+    assert_eq!(wakes2.count(), 0);
+
+    queue2.handle_request(Some(1), capturing_responder(captured2.clone()));
+    {
+        let log = captured2.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].seq.as_deref(), Some("1"));
+        assert_edit_payload(&log[0].body, "empty-queue-seq-1");
+        assert!(log[1].body.is_empty());
+        assert_eq!(log[1].seq, None);
+        assert_eq!(log[1].cache_control.as_deref(), Some("no-store"));
+    }
+    assert_eq!(wakes2.count(), 0);
+
+    assert!(queue2.handle_resumed());
+    assert!(!queue2.is_suspended());
+    assert_eq!(wakes2.count(), 1);
+    assert_eq!(
+        queue2.poll_edits_flushed(&mut cx2),
+        EditsFlushStatus::Ready {
+            recovered_stall: false,
+        }
+    );
+
+    // Subsequent poll after resume parks the responder instead of re-delivering seq=1.
+    queue2.handle_request(None, capturing_responder(captured2.clone()));
+    assert_eq!(captured2.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn parse_ack_seq_extracts_valid_u64_ack_param() {
     assert_eq!(parse_ack_seq(None), None);
     assert_eq!(parse_ack_seq(Some("ack=42")), Some(42));
