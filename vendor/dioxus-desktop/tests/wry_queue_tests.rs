@@ -1,4 +1,6 @@
-use dioxus_desktop::edits::{parse_ack_seq, EditResponder, EditsFlushStatus, WryQueue};
+use dioxus_desktop::edits::{
+    parse_ack_seq, EditResponder, EditsFlushStatus, WryQueue, EDIT_SEQ_HEADER,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -58,7 +60,7 @@ fn capturing_responder(log: Arc<Mutex<Vec<CapturedResponse>>>) -> TestResponder 
     TestResponder(Box::new(move |resp| {
         let seq = resp
             .headers()
-            .get("x-dioxus-edit-seq")
+            .get(EDIT_SEQ_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let cache_control = resp
@@ -623,10 +625,11 @@ fn ack_while_suspended_retires_inflight_without_popping_queued_edits() {
 }
 
 #[test]
-fn parse_ack_seq_extracts_valid_u64_ack_param() {
+fn parse_ack_seq_extracts_valid_u64_header_value() {
     assert_eq!(parse_ack_seq(None), None);
-    assert_eq!(parse_ack_seq(Some("ack=42")), Some(42));
-    assert_eq!(parse_ack_seq(Some("foo=1&ack=7&bar=2")), Some(7));
-    assert_eq!(parse_ack_seq(Some("ack=bad")), None);
-    assert_eq!(parse_ack_seq(Some("other=1")), None);
+    assert_eq!(parse_ack_seq(Some("42")), Some(42));
+    assert_eq!(parse_ack_seq(Some(" 7 ")), Some(7));
+    assert_eq!(parse_ack_seq(Some("")), None);
+    assert_eq!(parse_ack_seq(Some("bad")), None);
+    assert_eq!(parse_ack_seq(Some("-1")), None);
 }

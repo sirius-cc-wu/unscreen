@@ -34,6 +34,12 @@ impl EditResponder for wry::RequestAsyncResponder {
     }
 }
 
+/// HTTP response header carrying the monotonically increasing edit batch sequence number.
+pub const EDIT_SEQ_HEADER: &str = "x-dioxus-edit-seq";
+
+/// HTTP request header carrying the last DOM-applied edit sequence number acknowledged by the webview.
+pub const EDIT_ACK_HEADER: &str = "x-dioxus-edit-ack";
+
 fn respond_noop<R: EditResponder>(responder: R) {
     responder.respond(
         wry::http::Response::builder()
@@ -48,19 +54,16 @@ fn respond_edit<R: EditResponder>(responder: R, seq: u64, bytes: Vec<u8>) {
     responder.respond(
         wry::http::Response::builder()
             .status(200)
-            .header("x-dioxus-edit-seq", seq.to_string())
+            .header(EDIT_SEQ_HEADER, seq.to_string())
             .header("cache-control", "no-store")
             .body(bytes)
             .unwrap(),
     );
 }
 
-/// Parse an `ack=<u64>` sequence number from an optional `/__edits` query string.
-pub fn parse_ack_seq(query: Option<&str>) -> Option<u64> {
-    query?.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "ack").then(|| value.parse::<u64>().ok()).flatten()
-    })
+/// Parse a sequence number from an optional `x-dioxus-edit-ack` request header value.
+pub fn parse_ack_seq(header_value: Option<&str>) -> Option<u64> {
+    header_value?.trim().parse::<u64>().ok()
 }
 
 /// This handles communication between the requests that the webview makes and the interpreter. The interpreter constantly makes long running requests to the webview to get any edits that should be made to the DOM almost like server side events.
