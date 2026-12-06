@@ -34,8 +34,36 @@ impl EditResponder for wry::RequestAsyncResponder {
     }
 }
 
+/// HTTP response header carrying the monotonically increasing edit batch sequence number.
+pub const EDIT_SEQ_HEADER: &str = "x-dioxus-edit-seq";
+
+/// HTTP request header carrying the last DOM-applied edit sequence number acknowledged by the webview.
+pub const EDIT_ACK_HEADER: &str = "x-dioxus-edit-ack";
+
 fn respond_noop<R: EditResponder>(responder: R) {
-    responder.respond(wry::http::Response::new(Vec::new()));
+    responder.respond(
+        wry::http::Response::builder()
+            .status(200)
+            .header("cache-control", "no-store")
+            .body(Vec::new())
+            .unwrap(),
+    );
+}
+
+fn respond_edit<R: EditResponder>(responder: R, seq: u64, bytes: Vec<u8>) {
+    responder.respond(
+        wry::http::Response::builder()
+            .status(200)
+            .header(EDIT_SEQ_HEADER, seq.to_string())
+            .header("cache-control", "no-store")
+            .body(bytes)
+            .unwrap(),
+    );
+}
+
+/// Parse a sequence number from an optional `x-dioxus-edit-ack` request header value.
+pub fn parse_ack_seq(header_value: Option<&str>) -> Option<u64> {
+    header_value?.trim().parse::<u64>().ok()
 }
 
 /// This handles communication between the requests that the webview makes and the interpreter. The interpreter constantly makes long running requests to the webview to get any edits that should be made to the DOM almost like server side events.
@@ -59,7 +87,9 @@ impl<R: EditResponder> Default for WryQueue<R> {
 }
 
 struct WryQueueInner<R: EditResponder> {
-    edit_queue: VecDeque<Vec<u8>>,
+    edit_queue: VecDeque<(u64, Vec<u8>)>,
+    next_edit_seq: u64,
+    in_flight_edit: Option<(u64, Vec<u8>)>,
     edit_responder: Option<R>,
     // Stores any futures waiting for edits to be applied to the webview
     // NOTE: We don't use a Notify here because we need polling the notify to be cancel safe
@@ -70,6 +100,30 @@ struct WryQueueInner<R: EditResponder> {
     edits_sent_at: Option<Instant>,
     stall_timeout: Duration,
     mutation_state: MutationState,
+}
+
+impl<R: EditResponder> WryQueueInner<R> {
+    fn mark_flushed(&mut self) {
+        for waker in self.waiting_for_edits_flushed.drain(..) {
+            waker.wake();
+        }
+        self.edits_in_progress = false;
+        self.edits_sent_at = None;
+    }
+
+    fn finish_or_rearm_pending(&mut self) -> bool {
+        if let Some(responder) = self.edit_responder.take() {
+            respond_noop(responder);
+        }
+        if self.in_flight_edit.is_some() || !self.edit_queue.is_empty() {
+            self.edits_in_progress = true;
+            self.edits_sent_at = Some(Instant::now());
+            true
+        } else {
+            self.mark_flushed();
+            false
+        }
+    }
 }
 
 impl<R: EditResponder> Drop for WryQueueInner<R> {
@@ -85,6 +139,8 @@ impl<R: EditResponder> WryQueue<R> {
     pub fn with_stall_timeout(stall_timeout: Duration) -> Self {
         let inner = WryQueueInner {
             edit_queue: VecDeque::new(),
+            next_edit_seq: 1,
+            in_flight_edit: None,
             edit_responder: None,
             waiting_for_edits_flushed: Vec::new(),
             edits_in_progress: false,
@@ -99,7 +155,7 @@ impl<R: EditResponder> WryQueue<R> {
     }
 
     /// Handle an incoming `/__edits` request from the webview interpreter.
-    pub fn handle_request(&self, responder: R) {
+    pub fn handle_request(&self, ack_seq: Option<u64>, responder: R) {
         let mut myself = self
             .inner
             .write()
@@ -107,20 +163,30 @@ impl<R: EditResponder> WryQueue<R> {
         if let Some(prev) = myself.edit_responder.take() {
             respond_noop(prev);
         }
+        // Process explicit ACK before checking suspended so acknowledged batches are retired even across pause.
+        if let Some(acked) = ack_seq {
+            if myself
+                .in_flight_edit
+                .as_ref()
+                .is_some_and(|(seq, _)| *seq <= acked)
+            {
+                myself.in_flight_edit = None;
+            }
+        }
         if myself.suspended {
             respond_noop(responder);
             return;
         }
-        if let Some(bytes) = myself.edit_queue.pop_back() {
+        if let Some((seq, bytes)) = myself.in_flight_edit.clone() {
             myself.edits_sent_at = Some(Instant::now());
-            responder.respond(wry::http::Response::new(bytes));
+            respond_edit(responder, seq, bytes);
+        } else if let Some((seq, bytes)) = myself.edit_queue.pop_back() {
+            myself.in_flight_edit = Some((seq, bytes.clone()));
+            myself.edits_sent_at = Some(Instant::now());
+            respond_edit(responder, seq, bytes);
         } else {
             // There are now no edits that need to be applied to the webview
-            for waker in myself.waiting_for_edits_flushed.drain(..) {
-                waker.wake();
-            }
-            myself.edits_in_progress = false;
-            myself.edits_sent_at = None;
+            myself.mark_flushed();
             myself.edit_responder = Some(responder);
         }
     }
@@ -144,18 +210,34 @@ impl<R: EditResponder> WryQueue<R> {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let serialized_edits = myself.mutation_state.export_memory();
+        if serialized_edits.is_empty() {
+            return;
+        }
+        let seq = myself.next_edit_seq;
+        myself.next_edit_seq += 1;
         // There are pending edits that need to be applied to the webview before we run futures
         myself.edits_in_progress = true;
-        myself.edits_sent_at = (!myself.suspended).then(Instant::now);
         if myself.suspended {
             if let Some(prev) = myself.edit_responder.take() {
                 respond_noop(prev);
             }
-            myself.edit_queue.push_front(serialized_edits);
-        } else if let Some(responder) = myself.edit_responder.take() {
-            responder.respond(wry::http::Response::new(serialized_edits));
+            myself.edits_sent_at = None;
+            myself.edit_queue.push_front((seq, serialized_edits));
+        } else if myself.in_flight_edit.is_none() && myself.edit_queue.is_empty() {
+            if let Some(responder) = myself.edit_responder.take() {
+                myself.in_flight_edit = Some((seq, serialized_edits.clone()));
+                myself.edits_sent_at = Some(Instant::now());
+                respond_edit(responder, seq, serialized_edits);
+            } else {
+                myself.edits_sent_at = Some(Instant::now());
+                myself.edit_queue.push_front((seq, serialized_edits));
+            }
         } else {
-            myself.edit_queue.push_front(serialized_edits);
+            if let Some(prev) = myself.edit_responder.take() {
+                respond_noop(prev);
+            }
+            myself.edit_queue.push_front((seq, serialized_edits));
+            myself.edits_sent_at.get_or_insert_with(Instant::now);
         }
     }
 
@@ -191,22 +273,11 @@ impl<R: EditResponder> WryQueue<R> {
             .edits_sent_at
             .is_some_and(|t| t.elapsed() >= myself.stall_timeout);
         myself.suspended = false;
-        if was_suspended || stalled {
-            if let Some(responder) = myself.edit_responder.take() {
-                respond_noop(responder);
-            }
-            if myself.edit_queue.is_empty() {
-                for waker in myself.waiting_for_edits_flushed.drain(..) {
-                    waker.wake();
-                }
-                myself.edits_in_progress = false;
-                myself.edits_sent_at = None;
-            } else {
-                myself.edits_in_progress = true;
-                myself.edits_sent_at = Some(Instant::now());
-            }
+        let recover = was_suspended || stalled;
+        if recover {
+            myself.finish_or_rearm_pending();
         }
-        was_suspended || stalled
+        recover
     }
 
     /// Wait until all pending edits have been rendered in the webview.
@@ -226,24 +297,13 @@ impl<R: EditResponder> WryQueue<R> {
                 .edits_sent_at
                 .is_some_and(|t| t.elapsed() >= myself.stall_timeout)
         {
-            if let Some(responder) = myself.edit_responder.take() {
-                respond_noop(responder);
-            }
-            if myself.edit_queue.is_empty() {
-                for waker in myself.waiting_for_edits_flushed.drain(..) {
-                    waker.wake();
-                }
-                myself.edits_in_progress = false;
-                myself.edits_sent_at = None;
-                return EditsFlushStatus::Ready {
-                    recovered_stall: true,
-                };
-            } else {
-                myself.edits_in_progress = true;
-                myself.edits_sent_at = Some(Instant::now());
+            if myself.finish_or_rearm_pending() {
                 myself.waiting_for_edits_flushed.push(cx.waker().clone());
                 return EditsFlushStatus::Pending { needs_kick: true };
             }
+            return EditsFlushStatus::Ready {
+                recovered_stall: true,
+            };
         }
 
         myself.waiting_for_edits_flushed.push(cx.waker().clone());
