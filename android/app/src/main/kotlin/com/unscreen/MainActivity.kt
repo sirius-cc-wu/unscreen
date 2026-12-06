@@ -63,6 +63,8 @@ class MainActivity : WryActivity() {
     override fun onPause() {
         IS_FOREGROUNDED = false
         nativeSetForeground(false)
+        // WryActivity.onPause() must dispatch Event::Suspended before pausing Chromium via
+        // webViewRef?.onPause() (mirroring onResume()).
         super.onPause()
         webViewRef?.onPause()
     }

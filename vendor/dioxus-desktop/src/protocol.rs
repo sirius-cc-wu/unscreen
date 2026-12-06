@@ -200,6 +200,25 @@ fn module_loader(root_id: &str, headless: bool) -> String {
         NativeInterpreter.prototype.__unscreenRafPending = false;
         NativeInterpreter.prototype.__unscreenRafFallbackTimer = null;
 
+        NativeInterpreter.prototype.__unscreenScheduleRetry = function(fixedDelayMs) {{
+            if (document.visibilityState === "hidden") {{
+                return;
+            }}
+            const delayMs = typeof fixedDelayMs === "number"
+                ? fixedDelayMs
+                : (() => {{
+                    this.__unscreenRetryCount += 1;
+                    return Math.min(50 * Math.pow(2, Math.min(this.__unscreenRetryCount - 1, 5)), 1000);
+                }})();
+            if (this.__unscreenRetryTimer !== null) {{
+                clearTimeout(this.__unscreenRetryTimer);
+            }}
+            this.__unscreenRetryTimer = setTimeout(() => {{
+                this.__unscreenRetryTimer = null;
+                this.waitForRequest(this.headless);
+            }}, delayMs);
+        }};
+
         NativeInterpreter.prototype.enqueueBytes = function(entry) {{
             if (!entry) return;
             const item = typeof entry === "object" && "bytes" in entry
@@ -219,25 +238,22 @@ fn module_loader(root_id: &str, headless: bool) -> String {
         NativeInterpreter.prototype.flushQueuedBytes = function() {{
             const byteArray = Array.isArray(this.queuedBytes) ? this.queuedBytes : [];
             this.queuedBytes = [];
-            for (const entry of byteArray) {{
-                if (!entry) continue;
-                const item = typeof entry === "object" && "bytes" in entry
-                    ? entry
-                    : {{ seq: 0, bytes: entry }};
-                const seq = typeof item.seq === "number" ? item.seq : 0;
-                const bytes = item.bytes;
+            for (const item of byteArray) {{
+                const seq = item ? item.seq : 0;
+                const bytes = item ? item.bytes : null;
                 if (!bytes || bytes.byteLength === 0) continue;
                 if (seq > 0 && seq <= this.__unscreenLastAppliedSeq) continue;
                 try {{
                     this.run_from_bytes(bytes);
                 }} catch (err) {{
                     console.error("[unscreen] run_from_bytes failed for seq=" + seq, err);
-                    break;
+                    return false;
                 }}
                 if (seq > this.__unscreenLastAppliedSeq) {{
                     this.__unscreenLastAppliedSeq = seq;
                 }}
             }}
+            return true;
         }};
 
         NativeInterpreter.prototype.completeFrameFlush = function() {{
@@ -247,12 +263,16 @@ fn module_loader(root_id: &str, headless: bool) -> String {
                 this.__unscreenRafFallbackTimer = null;
             }}
             if (Array.isArray(this.queuedBytes) && this.queuedBytes.length > 0) {{
-                try {{
-                    this.flushQueuedBytes();
-                }} finally {{
+                const applied = this.flushQueuedBytes();
+                if (applied) {{
+                    this.__unscreenRetryCount = 0;
                     this.waitForRequest(this.headless);
+                    return true;
                 }}
+                this.__unscreenScheduleRetry();
+                return false;
             }}
+            return true;
         }};
 
         NativeInterpreter.prototype.rafEdits = function(headless, entry) {{
@@ -304,35 +324,22 @@ fn module_loader(root_id: &str, headless: bool) -> String {
                             bytes.byteLength > 0 &&
                             !(editSeq > 0 && editSeq <= this.__unscreenLastAppliedSeq)
                         ) {{
-                            this.enqueueBytes({{ seq: editSeq, bytes }});
-                            if (this.headless) {{
-                                this.completeFrameFlush();
-                            }} else if (!this.__unscreenRafPending) {{
-                                this.rafEdits(this.headless, null);
-                            }}
+                            this.rafEdits(this.headless, {{ seq: editSeq, bytes }});
                         }}
                         return;
                     }}
                     this.__unscreenRequestInFlight = false;
                     this.__unscreenAbortController = null;
                     this.__unscreenParkedBeforeHide = false;
-                    this.__unscreenRetryCount = 0;
 
                     if (!bytes || bytes.byteLength === 0) {{
-                        if (document.visibilityState === "hidden") {{
-                            return;
-                        }}
-                        if (this.__unscreenRetryTimer !== null) {{
-                            clearTimeout(this.__unscreenRetryTimer);
-                        }}
-                        this.__unscreenRetryTimer = setTimeout(() => {{
-                            this.__unscreenRetryTimer = null;
-                            this.waitForRequest(this.headless);
-                        }}, 50);
+                        this.__unscreenRetryCount = 0;
+                        this.__unscreenScheduleRetry(50);
                         return;
                     }}
 
                     if (editSeq > 0 && editSeq <= this.__unscreenLastAppliedSeq) {{
+                        this.__unscreenRetryCount = 0;
                         if (document.visibilityState !== "hidden") {{
                             this.waitForRequest(this.headless);
                         }}
@@ -348,18 +355,7 @@ fn module_loader(root_id: &str, headless: bool) -> String {
                     this.__unscreenRequestInFlight = false;
                     this.__unscreenAbortController = null;
                     this.__unscreenParkedBeforeHide = false;
-                    if (document.visibilityState === "hidden") {{
-                        return;
-                    }}
-                    this.__unscreenRetryCount += 1;
-                    const delayMs = Math.min(50 * Math.pow(2, Math.min(this.__unscreenRetryCount - 1, 5)), 1000);
-                    if (this.__unscreenRetryTimer !== null) {{
-                        clearTimeout(this.__unscreenRetryTimer);
-                    }}
-                    this.__unscreenRetryTimer = setTimeout(() => {{
-                        this.__unscreenRetryTimer = null;
-                        this.waitForRequest(this.headless);
-                    }}, delayMs);
+                    this.__unscreenScheduleRetry();
                 }});
         }};
 
@@ -378,13 +374,14 @@ fn module_loader(root_id: &str, headless: bool) -> String {
                 this.__unscreenParkedBeforeHide = false;
                 this.__unscreenRequestInFlight = false;
             }}
+            let flushFailed = false;
             if (
                 this.__unscreenRafPending ||
                 (Array.isArray(this.queuedBytes) && this.queuedBytes.length > 0)
             ) {{
-                this.completeFrameFlush();
+                flushFailed = !this.completeFrameFlush();
             }}
-            if (!this.__unscreenRequestInFlight) {{
+            if (!flushFailed && !this.__unscreenRequestInFlight) {{
                 if (this.__unscreenRetryTimer !== null) {{
                     clearTimeout(this.__unscreenRetryTimer);
                     this.__unscreenRetryTimer = null;
