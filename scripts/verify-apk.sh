@@ -54,4 +54,12 @@ if grep -E "android.permission.INTERNET|android.permission.ACCESS_NETWORK_STATE|
     exit 1
 fi
 
+echo "Verifying APK signing certificate..."
+"$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$APK_PATH" > "$WORKSPACE/apksigner_out.txt"
+cat "$WORKSPACE/apksigner_out.txt"
+if [ "${VERIFY_RELEASE_SIGNING:-false}" = "true" ] && grep -q "CN=Android Debug" "$WORKSPACE/apksigner_out.txt"; then
+    echo "Error: Release APK must not be signed with debug certificate (CN=Android Debug) when VERIFY_RELEASE_SIGNING=true!" >&2
+    exit 1
+fi
+
 echo "APK verification passed successfully."

@@ -60,6 +60,8 @@ jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
+    env:
+      REQUIRE_RELEASE_SIGNING: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) && 'true' || 'false' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -100,8 +102,34 @@ jobs:
           git diff --exit-code android/app/src/main/kotlin/dev/dioxus/main/
           [ -z "$(git status --porcelain android/app/src/main/kotlin/dev/dioxus/main/)" ]
 
+      - name: Prepare Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/unscreen-release.p12")
+            chmod 600 "$RUNNER_TEMP/unscreen-release.p12"
+            if ! [ -s "$RUNNER_TEMP/unscreen-release.p12" ]; then
+              echo "Error: Decoded release keystore file is empty." >&2
+              exit 1
+            fi
+            {
+              echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/unscreen-release.p12"
+              echo "VERIFY_RELEASE_SIGNING=true"
+            } >> "$GITHUB_ENV"
+          elif [ "$REQUIRE_RELEASE_SIGNING" = "true" ]; then
+            echo "Error: ANDROID_KEYSTORE_BASE64 secret is required on main/tag pushes (REQUIRE_RELEASE_SIGNING=true)." >&2
+            exit 1
+          else
+            echo "VERIFY_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Build Android APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace
@@ -111,6 +139,10 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           bash scripts/verify-apk.sh android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Clean Up Release Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/unscreen-release.p12"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
