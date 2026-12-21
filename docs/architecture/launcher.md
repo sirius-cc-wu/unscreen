@@ -2,10 +2,11 @@
 type: "Architecture"
 title: "Unscreen Minimalist Launcher Architecture"
 description: "Living subsystem architecture, Larman logical/process/data views, native architecture rules (A1-A6), and coordinator operation contracts (OC-L1..OC-L4, OC-L6..OC-L12) for the session-gated text-only Android Home launcher with 60s foreground unlock wait and 1-session auto-relock."
-status: "draft"
+status: "accepted"
 date: "2026-12-22"
 tags: [architecture, rust, dioxus, android, launcher, hexagonal]
 generated: { by: "agent/thinker", at: "2026-12-22T04:00:00+08:00" }
+verified: { by: "human:sirius", at: "2026-12-22T04:11:00+08:00" }
 ---
 
 # Unscreen Minimalist Launcher Architecture
