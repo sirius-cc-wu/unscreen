@@ -49,7 +49,10 @@ impl UnlockWaitHarness {
 
     fn seed_apps(&mut self, apps: Vec<InstalledApp>) {
         self.platform.set_installed_apps(apps);
-        let sorted = self.coord.query_sorted_installed_apps().expect("query apps");
+        let sorted = self
+            .coord
+            .query_sorted_installed_apps()
+            .expect("query apps");
         self.coord.apply_sorted_installed_apps(sorted);
     }
 
@@ -140,18 +143,25 @@ fn test_set_app_policy_precedence_and_noop_guard() {
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
         .expect("same-policy no-op");
     assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
-    assert_eq!(std::fs::read(h.config_path()).expect("read config"), before_bytes);
+    assert_eq!(
+        std::fs::read(h.config_path()).expect("read config"),
+        before_bytes
+    );
 
     for target in [AppPolicy::Normal, AppPolicy::Work, AppPolicy::Occasional] {
         let err = h.coord.set_app_policy(&youtube.package_name, target);
         assert!(matches!(err, Err(CoordinatorError::UnlockWaitRequired)));
-        assert_eq!(h.coord.app_policy(&youtube.package_name), AppPolicy::Distracting);
+        assert_eq!(
+            h.coord.app_policy(&youtube.package_name),
+            AppPolicy::Distracting
+        );
         assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
     }
 
     let backup = h.block_config_rename_with_dir();
     assert!(matches!(
-        h.coord.set_app_policy(&maps.package_name, AppPolicy::Occasional),
+        h.coord
+            .set_app_policy(&maps.package_name, AppPolicy::Occasional),
         Err(CoordinatorError::Storage(_))
     ));
     assert_eq!(h.coord.app_policy(&maps.package_name), AppPolicy::Normal);
@@ -165,7 +175,8 @@ fn test_set_app_policy_precedence_and_noop_guard() {
         Err(CoordinatorError::InvalidPackageName)
     ));
     assert!(matches!(
-        h.coord.set_app_policy(&youtube.package_name, AppPolicy::Normal),
+        h.coord
+            .set_app_policy(&youtube.package_name, AppPolicy::Normal),
         Err(CoordinatorError::BlockedDuringFocus)
     ));
 }
@@ -186,7 +197,8 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         .expect("mark reddit distracting");
 
     assert!(matches!(
-        h.coord.confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
+        h.coord
+            .confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
         Err(CoordinatorError::UnlockWaitNotReady)
     ));
     assert!(matches!(
@@ -224,11 +236,13 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         Some(42)
     );
     assert!(matches!(
-        h.coord.confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
+        h.coord
+            .confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
         Err(CoordinatorError::UnlockWaitNotReady)
     ));
     assert!(matches!(
-        h.coord.confirm_unlock_wait(UnlockResolution::PermanentNormal),
+        h.coord
+            .confirm_unlock_wait(UnlockResolution::PermanentNormal),
         Err(CoordinatorError::UnlockWaitNotReady)
     ));
 
@@ -237,7 +251,8 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
 
     let backup = h.block_config_rename_with_dir();
     assert!(matches!(
-        h.coord.confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
+        h.coord
+            .confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
         Err(CoordinatorError::Storage(_))
     ));
     assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
@@ -251,7 +266,10 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         .confirm_unlock_wait(UnlockResolution::TemporaryOneSession)
         .expect("confirm temporary unlock");
     assert!(h.coord.active_unlock_wait().is_none());
-    assert_eq!(h.coord.app_policy(&youtube.package_name), AppPolicy::Distracting);
+    assert_eq!(
+        h.coord.app_policy(&youtube.package_name),
+        AppPolicy::Distracting
+    );
     assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
 
     assert!(matches!(
@@ -269,12 +287,11 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
     assert!(h.coord.active_unlock_wait().is_none());
     assert_eq!(h.coord.app_policy(&reddit.package_name), AppPolicy::Normal);
     assert!(!h.coord.is_temporarily_unlocked(&reddit.package_name));
-    assert!(
-        !h.coord
-            .launcher_config()
-            .policies
-            .contains_key(&reddit.package_name)
-    );
+    assert!(!h
+        .coord
+        .launcher_config()
+        .policies
+        .contains_key(&reddit.package_name));
 
     h.coord
         .start_session(DurationPreset::TenMinutes, 2_000_000)
@@ -288,7 +305,8 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         Err(CoordinatorError::BlockedDuringFocus)
     ));
     assert!(matches!(
-        h.coord.confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
+        h.coord
+            .confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
         Err(CoordinatorError::BlockedDuringFocus)
     ));
 }
@@ -321,7 +339,10 @@ fn test_revoke_temporary_unlock_preconditions_and_fail_closed() {
         .revoke_temporary_unlock(&youtube.package_name)
         .expect("revoke succeeds");
     assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
-    assert_eq!(h.coord.app_policy(&youtube.package_name), AppPolicy::Distracting);
+    assert_eq!(
+        h.coord.app_policy(&youtube.package_name),
+        AppPolicy::Distracting
+    );
 
     h.grant_one_session_unlock(&youtube, 1200);
     h.coord
@@ -488,7 +509,9 @@ fn test_unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
         Some(15)
     );
     h.platform.push_nav_event(LauncherNavEvent::Resume);
-    let mut host = SimpleHost { coord: h.coord.clone() };
+    let mut host = SimpleHost {
+        coord: h.coord.clone(),
+    };
     unscreen_app::reconcile_nav_wakeup(&mut host, 1160);
     assert!(host.coord.active_unlock_wait().is_none());
 }
@@ -529,12 +552,11 @@ fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
     h.coord.abandon(4100).expect("abandon session 2");
     assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
     assert!(!h.coord.is_temporarily_unlocked(&reddit.package_name));
-    assert!(
-        !h.store
-            .load_launcher_config()
-            .expect("load config after abandon")
-            .has_temporary_unlocks()
-    );
+    assert!(!h
+        .store
+        .load_launcher_config()
+        .expect("load config after abandon")
+        .has_temporary_unlocks());
 
     h.grant_one_session_unlock(&youtube, 5000);
     h.coord
@@ -546,12 +568,11 @@ fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
         .expect("background completion restore");
     assert!(matches!(restore, SessionRestoreResult::CompletedJustNow(_)));
     assert!(!restarted.is_temporarily_unlocked(&youtube.package_name));
-    assert!(
-        !h.store
-            .load_launcher_config()
-            .expect("load config after restore")
-            .has_temporary_unlocks()
-    );
+    assert!(!h
+        .store
+        .load_launcher_config()
+        .expect("load config after restore")
+        .has_temporary_unlocks());
 }
 
 #[test]
@@ -659,7 +680,9 @@ fn test_zero_write_guard_when_no_temporary_unlocks_exist() {
     h.coord
         .start_session(DurationPreset::TenMinutes, 2_000_000)
         .expect("start session 2");
-    h.coord.abandon(2100).expect("abandon without writing config");
+    h.coord
+        .abandon(2100)
+        .expect("abandon without writing config");
     assert_eq!(
         std::fs::read_to_string(h.config_path()).expect("read config"),
         "{unreadable"
