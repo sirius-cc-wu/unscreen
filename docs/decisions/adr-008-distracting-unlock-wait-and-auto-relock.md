@@ -9,7 +9,7 @@ supersedes: ""
 superseded_by: ""
 tags: [architecture, decision, rust, dioxus, android, launcher, focus]
 generated: { by: "agent/thinker", at: "2026-12-22T04:30:00+08:00" }
-verified: { by: "process:gate2-goldfish", at: "2026-12-22T04:23:36+08:00" }
+verified: { by: "human:sirius", at: "2026-12-22T04:41:00+08:00" }
 ---
 
 # ADR-008: 60-Second Foreground Unlock Wait and Fail-Closed 1-Session Auto-Relock
