@@ -7,7 +7,7 @@ use unscreen_core::{
     sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary, DurationPreset,
     FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent, MockPlatformServices,
     PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionState,
-    SessionTickResult, MAX_NAV_EVENTS,
+    SessionTickResult, UnlockResolution, UnlockWait, MAX_NAV_EVENTS, UNLOCK_WAIT_SECS,
 };
 
 /// AC-1.1: Initializing FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000)
@@ -529,4 +529,91 @@ fn test_nav_event_queue_bounds_drop_oldest_and_preserve_newer_tail() {
     assert_eq!(drained.len(), MAX_NAV_EVENTS);
     assert_eq!(drained.first(), Some(&LauncherNavEvent::Home));
     assert_eq!(drained.last(), Some(&LauncherNavEvent::Pause));
+}
+
+#[test]
+fn test_unlock_wait_monotonic_countdown_and_clock_skew() {
+    let app = InstalledApp {
+        package_name: "com.youtube".into(),
+        activity_name: "com.youtube.Main".into(),
+        label: "YouTube".into(),
+    };
+    let mut wait = UnlockWait::start(app.clone(), 1000);
+    assert_eq!(UNLOCK_WAIT_SECS, 60);
+    assert_eq!(wait.app, app);
+    assert_eq!(wait.started_at_epoch_secs, 1000);
+    assert_eq!(wait.target_end_epoch_secs, 1060);
+    assert_eq!(wait.remaining_secs(), 60);
+    assert!(!wait.is_ready());
+
+    assert_eq!(wait.evaluate_tick(1018), 42);
+    assert_eq!(wait.remaining_secs(), 42);
+    assert!(!wait.is_ready());
+
+    assert_eq!(wait.evaluate_tick(1008), 42);
+    assert_eq!(wait.remaining_secs(), 42);
+    assert!(!wait.is_ready());
+
+    assert_eq!(wait.evaluate_tick(900), 42);
+    assert_eq!(wait.remaining_secs(), 42);
+
+    assert_eq!(wait.evaluate_tick(1059), 1);
+    assert!(!wait.is_ready());
+
+    assert_eq!(wait.evaluate_tick(1060), 0);
+    assert_eq!(wait.remaining_secs(), 0);
+    assert!(wait.is_ready());
+
+    assert_eq!(wait.evaluate_tick(1200), 0);
+    assert!(wait.is_ready());
+
+    let res_temp = UnlockResolution::TemporaryOneSession;
+    let res_norm = UnlockResolution::PermanentNormal;
+    assert_ne!(res_temp, res_norm);
+}
+
+#[test]
+fn test_launcher_config_temporary_unlocks_invariant_and_normalization() {
+    let mut config = LauncherConfig::default();
+    assert!(!config.has_temporary_unlocks());
+    assert!(!config.grant_temporary_unlock("com.example.normal"));
+    assert!(!config.is_temporarily_unlocked("com.example.normal"));
+
+    config.set_policy("com.example.work", AppPolicy::Work);
+    assert!(!config.grant_temporary_unlock("com.example.work"));
+
+    config.set_policy("com.youtube", AppPolicy::Distracting);
+    assert!(config.grant_temporary_unlock("com.youtube"));
+    assert!(!config.grant_temporary_unlock("com.youtube"));
+    assert!(config.has_temporary_unlocks());
+    assert!(config.is_temporarily_unlocked("com.youtube"));
+
+    config.set_policy("com.reddit", AppPolicy::Distracting);
+    assert!(config.grant_temporary_unlock("com.reddit"));
+    assert!(config.revoke_temporary_unlock("com.youtube"));
+    assert!(!config.revoke_temporary_unlock("com.youtube"));
+    assert!(!config.is_temporarily_unlocked("com.youtube"));
+    assert!(config.is_temporarily_unlocked("com.reddit"));
+
+    config.set_policy("com.reddit", AppPolicy::Normal);
+    assert!(!config.is_temporarily_unlocked("com.reddit"));
+    assert!(!config.has_temporary_unlocks());
+
+    config.set_policy("com.youtube", AppPolicy::Distracting);
+    assert!(config.grant_temporary_unlock("com.youtube"));
+    config.set_policy("com.youtube", AppPolicy::Work);
+    assert!(!config.is_temporarily_unlocked("com.youtube"));
+    assert!(!config.has_temporary_unlocks());
+
+    config.set_policy("com.youtube", AppPolicy::Distracting);
+    assert!(config.grant_temporary_unlock("com.youtube"));
+    config.temporary_unlocks.insert("com.orphan".into());
+    assert!(!config.is_temporarily_unlocked("com.orphan"));
+    config.normalize();
+    assert!(config.temporary_unlocks.contains("com.youtube"));
+    assert!(!config.temporary_unlocks.contains("com.orphan"));
+
+    config.clear_temporary_unlocks();
+    assert!(!config.has_temporary_unlocks());
+    assert_eq!(config.policy_for("com.youtube"), AppPolicy::Distracting);
 }

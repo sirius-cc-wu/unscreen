@@ -243,3 +243,55 @@ fn test_w3_legacy_active_session_without_wake_up_alarm_defaults_false() {
     assert!(reloaded.wake_up_alarm);
     assert_eq!(reloaded.alarm_mode(), CompletionAlarmMode::WakeUp);
 }
+
+#[test]
+fn test_launcher_config_temporary_unlocks_persistence_and_pruning() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store = JsonStore::new(tmp.path()).expect("Failed to initialize store");
+    let config_path = tmp.path().join(JsonStore::LAUNCHER_CONFIG_FILE);
+
+    let mut config = LauncherConfig::default();
+    config.set_policy("com.youtube", AppPolicy::Distracting);
+    store
+        .save_launcher_config(&config)
+        .expect("Failed to save config without temporary unlocks");
+    let raw_empty = std::fs::read_to_string(&config_path).expect("read raw empty");
+    assert!(
+        !raw_empty.contains("temporary_unlocks"),
+        "Empty temporary_unlocks must be omitted from JSON"
+    );
+
+    std::fs::write(
+        &config_path,
+        br#"{"policies":{"com.youtube":"Distracting"}}"#,
+    )
+    .expect("Failed to write legacy config");
+    let legacy = store
+        .load_launcher_config()
+        .expect("Legacy config without temporary_unlocks must load");
+    assert_eq!(legacy.policy_for("com.youtube"), AppPolicy::Distracting);
+    assert!(!legacy.has_temporary_unlocks());
+
+    assert!(config.grant_temporary_unlock("com.youtube"));
+    store
+        .save_launcher_config(&config)
+        .expect("Failed to save config with temporary unlock");
+    let reloaded = store
+        .load_launcher_config()
+        .expect("Failed to reload config with temporary unlock");
+    assert!(reloaded.is_temporarily_unlocked("com.youtube"));
+    assert_eq!(reloaded.policy_for("com.youtube"), AppPolicy::Distracting);
+
+    std::fs::write(
+        &config_path,
+        br#"{"policies":{"com.youtube":"Distracting","com.camera":"Work"},"temporary_unlocks":["com.youtube","com.camera","com.orphan"]}"#,
+    )
+    .expect("Failed to write config with orphaned unlocks");
+    let normalized = store
+        .load_launcher_config()
+        .expect("Failed to load and normalize config");
+    assert!(normalized.is_temporarily_unlocked("com.youtube"));
+    assert!(!normalized.is_temporarily_unlocked("com.camera"));
+    assert!(!normalized.is_temporarily_unlocked("com.orphan"));
+    assert_eq!(normalized.temporary_unlocks.len(), 1);
+}

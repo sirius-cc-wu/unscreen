@@ -149,7 +149,8 @@ impl JsonStore {
                 if data.iter().all(|b| b.is_ascii_whitespace()) {
                     return Ok(LauncherConfig::default());
                 }
-                let config: LauncherConfig = serde_json::from_slice(&data)?;
+                let mut config: LauncherConfig = serde_json::from_slice(&data)?;
+                config.normalize();
                 Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LauncherConfig::default()),
