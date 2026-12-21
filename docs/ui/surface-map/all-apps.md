@@ -1,7 +1,7 @@
 # Surface: `all-apps`
 
 ## Sub-features
-- `AA-1`: Alphabetical text-only list of launchable installed apps (`Work`, `Occasional`, and `Normal` policies; `Distracting` apps are filtered out) during an active focus session, with 1-tap launch.
+- `AA-1`: Alphabetical text-only list of launchable installed apps (`Work`, `Occasional`, `Normal`, and `Distracting` apps holding an active 1-session temporary unlock; locked `Distracting` apps are filtered out) during an active focus session, with 1-tap launch. Temporarily unlocked `Distracting` apps auto-relock when that focus session completes or is abandoned.
 - `AA-2`: Header `← Back` button (and Android `KEYCODE_BACK`) returns to `ActiveSessionView` (`Home` route).
 
 ## How to get to it (user POV)
