@@ -2,7 +2,7 @@
 
 use crate::math;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Milliseconds since Unix epoch for globally unique, sortable session identification.
 pub type SessionId = u64;
@@ -240,10 +240,65 @@ pub enum AppPolicy {
     Distracting,
 }
 
-/// Persisted per-package launcher policy configuration.
+/// Mandatory foreground wait duration before leaving `AppPolicy::Distracting`.
+pub const UNLOCK_WAIT_SECS: u32 = 60;
+
+/// User-selected outcome upon completing the 60-second foreground unlock wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockResolution {
+    TemporaryOneSession,
+    PermanentNormal,
+}
+
+/// Monotonic foreground-only countdown value object for unlocking a `Distracting` app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockWait {
+    pub app: InstalledApp,
+    pub started_at_epoch_secs: u64,
+    pub target_end_epoch_secs: u64,
+    pub last_known_remaining_secs: u32,
+}
+
+impl UnlockWait {
+    /// Starts a new 60-second unlock wait anchored at `now_secs`.
+    pub fn start(app: InstalledApp, now_secs: u64) -> Self {
+        Self {
+            app,
+            started_at_epoch_secs: now_secs,
+            target_end_epoch_secs: now_secs.saturating_add(UNLOCK_WAIT_SECS as u64),
+            last_known_remaining_secs: UNLOCK_WAIT_SECS,
+        }
+    }
+
+    /// Evaluates a foreground tick with monotonic clamping against backward clock skew.
+    pub fn evaluate_tick(&mut self, current_epoch_secs: u64) -> u32 {
+        let clamped = math::calculate_remaining_secs(
+            self.target_end_epoch_secs,
+            current_epoch_secs,
+            UNLOCK_WAIT_SECS,
+            self.last_known_remaining_secs,
+        );
+        self.last_known_remaining_secs = clamped;
+        clamped
+    }
+
+    /// Returns the last clamped remaining wait time in seconds.
+    pub fn remaining_secs(&self) -> u32 {
+        self.last_known_remaining_secs
+    }
+
+    /// Returns whether the wait countdown has reached zero seconds.
+    pub fn is_ready(&self) -> bool {
+        self.last_known_remaining_secs == 0
+    }
+}
+
+/// Persisted per-package launcher policy configuration and active single-session unlocks.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub policies: BTreeMap<String, AppPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub temporary_unlocks: BTreeSet<String>,
 }
 
 impl LauncherConfig {
@@ -252,13 +307,51 @@ impl LauncherConfig {
         self.policies.get(package_name).copied().unwrap_or_default()
     }
 
-    /// Sets the policy for `package_name`, removing the entry if set back to `AppPolicy::Normal`.
+    /// Returns whether `package_name` is `Distracting` and currently holds a temporary unlock.
+    pub fn is_temporarily_unlocked(&self, package_name: &str) -> bool {
+        self.policy_for(package_name) == AppPolicy::Distracting
+            && self.temporary_unlocks.contains(package_name)
+    }
+
+    /// Returns whether any temporary unlock entries are currently recorded.
+    pub fn has_temporary_unlocks(&self) -> bool {
+        !self.temporary_unlocks.is_empty()
+    }
+
+    /// Sets the policy for `package_name`, removing `Normal` entries and clearing unlocks if not `Distracting`.
     pub fn set_policy(&mut self, package_name: &str, policy: AppPolicy) {
         if policy == AppPolicy::Normal {
             self.policies.remove(package_name);
         } else {
             self.policies.insert(package_name.to_string(), policy);
         }
+        if policy != AppPolicy::Distracting {
+            self.temporary_unlocks.remove(package_name);
+        }
+    }
+
+    /// Grants a single-session temporary unlock if `package_name` has policy `Distracting`.
+    pub fn grant_temporary_unlock(&mut self, package_name: &str) -> bool {
+        if self.policy_for(package_name) != AppPolicy::Distracting {
+            return false;
+        }
+        self.temporary_unlocks.insert(package_name.to_string())
+    }
+
+    /// Revokes any active temporary unlock for `package_name`.
+    pub fn revoke_temporary_unlock(&mut self, package_name: &str) -> bool {
+        self.temporary_unlocks.remove(package_name)
+    }
+
+    /// Clears all active temporary unlock exemptions.
+    pub fn clear_temporary_unlocks(&mut self) {
+        self.temporary_unlocks.clear();
+    }
+
+    /// Prunes orphaned temporary unlocks whose stored policy is not `Distracting`.
+    pub fn normalize(&mut self) {
+        self.temporary_unlocks
+            .retain(|pkg| self.policies.get(pkg) == Some(&AppPolicy::Distracting));
     }
 }
 

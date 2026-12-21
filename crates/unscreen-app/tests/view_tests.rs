@@ -4,8 +4,10 @@ use dioxus::dioxus_core::{
 };
 use dioxus::prelude::*;
 use unscreen_app::views::manage_apps_view::next_app_policy;
-use unscreen_app::{ActiveSessionView, FrictionDialog, PresetPickerView};
-use unscreen_core::{AppPolicy, DurationPreset, InstalledApp};
+use unscreen_app::{
+    ActiveSessionView, FrictionDialog, ManageAppsView, PresetPickerView, UnlockWaitDialog,
+};
+use unscreen_core::{AppPolicy, DurationPreset, InstalledApp, UnlockWait};
 
 #[derive(Default)]
 struct TextCollector {
@@ -392,5 +394,234 @@ fn test_manage_apps_policy_cycle_order() {
         next_app_policy(AppPolicy::Occasional),
         AppPolicy::Distracting
     );
-    assert_eq!(next_app_policy(AppPolicy::Distracting), AppPolicy::Normal);
+    assert_eq!(
+        next_app_policy(AppPolicy::Distracting),
+        AppPolicy::Distracting
+    );
+}
+
+#[test]
+fn test_manage_apps_view_status_labels_and_modal() {
+    fn manage_view_with_statuses() -> Element {
+        let apps = vec![
+            (
+                sample_app("com.example.camera", "Main", "Camera"),
+                AppPolicy::Work,
+                false,
+            ),
+            (
+                sample_app("com.example.reddit", "Main", "Reddit"),
+                AppPolicy::Distracting,
+                true,
+            ),
+            (
+                sample_app("com.example.youtube", "Main", "YouTube"),
+                AppPolicy::Distracting,
+                false,
+            ),
+        ];
+        rsx! {
+            ManageAppsView {
+                apps: apps,
+                active_unlock_wait: None,
+                unlock_wait_error: None,
+                on_tap_app: move |_| {},
+                on_cancel_unlock_wait: move |_| {},
+                on_confirm_unlock_one_session: move |_| {},
+                on_confirm_mark_normal: move |_| {},
+                on_back: move |_| {},
+            }
+        }
+    }
+
+    let rendered = collect_rendered_text(manage_view_with_statuses);
+    assert!(rendered.contains_exact("Manage Apps"));
+    assert!(rendered.contains_exact(
+        "Tap to cycle: Normal -> Work -> Occasional -> Distracting (tap Distracting to unlock)"
+    ));
+    assert!(rendered.contains_exact("Camera"));
+    assert!(rendered.contains_exact("Work"));
+    assert!(rendered.contains_exact("Reddit"));
+    assert!(rendered.contains_exact("Unlocked (1 session)"));
+    assert!(rendered.contains_exact("YouTube"));
+    assert!(rendered.contains_exact("Distracting"));
+    assert!(!rendered.contains_exact("Unlock for 1 Session"));
+    assert!(!rendered.has_tag("img"));
+    assert!(!rendered.has_tag("svg"));
+
+    fn manage_view_with_modal() -> Element {
+        let youtube = sample_app("com.example.youtube", "Main", "YouTube");
+        let wait = UnlockWait::start(youtube.clone(), 1000);
+        rsx! {
+            ManageAppsView {
+                apps: vec![(youtube, AppPolicy::Distracting, false)],
+                active_unlock_wait: Some(wait),
+                unlock_wait_error: Some("Storage write failed".to_string()),
+                on_tap_app: move |_| {},
+                on_cancel_unlock_wait: move |_| {},
+                on_confirm_unlock_one_session: move |_| {},
+                on_confirm_mark_normal: move |_| {},
+                on_back: move |_| {},
+            }
+        }
+    }
+
+    let modal = collect_rendered_text(manage_view_with_modal);
+    assert!(modal.contains_exact("YouTube"));
+    assert!(modal.contains_exact("60s"));
+    assert!(modal.contains_exact("Storage write failed"));
+    assert!(modal.contains_exact("Unlock for 1 Session"));
+    assert!(modal.contains_exact("Mark as Normal"));
+    assert!(modal.contains_exact("Cancel"));
+}
+
+#[derive(Default)]
+struct ButtonCollector {
+    buttons: Vec<(String, bool)>,
+    styles: Vec<String>,
+    texts: Vec<String>,
+}
+
+impl ButtonCollector {
+    fn visit_node(&mut self, node: &TemplateNode) {
+        match node {
+            TemplateNode::Element {
+                tag,
+                attrs,
+                children,
+                ..
+            } => {
+                let mut disabled = false;
+                let mut style = String::new();
+                for attr in *attrs {
+                    if let TemplateAttribute::Static { name, value, .. } = attr {
+                        if *name == "disabled" && *value != "false" {
+                            disabled = true;
+                        }
+                        if *name == "style" {
+                            style = (*value).to_string();
+                        }
+                    }
+                }
+                if !style.is_empty() {
+                    self.styles.push(style);
+                }
+                if *tag == "button" {
+                    let mut label = String::new();
+                    for child in *children {
+                        if let TemplateNode::Text { text } = child {
+                            label.push_str(text);
+                        }
+                    }
+                    self.buttons.push((label, disabled));
+                }
+                for child in *children {
+                    self.visit_node(child);
+                }
+            }
+            TemplateNode::Text { text } => self.texts.push((*text).to_string()),
+            TemplateNode::Dynamic { .. } => {}
+        }
+    }
+
+    fn is_disabled(&self, label: &str) -> Option<bool> {
+        self.buttons
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, disabled)| *disabled)
+    }
+}
+
+impl WriteMutations for ButtonCollector {
+    fn append_children(&mut self, _id: ElementId, _m: usize) {}
+    fn assign_node_id(&mut self, _path: &'static [u8], _id: ElementId) {}
+    fn create_placeholder(&mut self, _id: ElementId) {}
+    fn create_text_node(&mut self, value: &str, _id: ElementId) {
+        self.texts.push(value.to_string());
+    }
+    fn load_template(&mut self, template: Template, index: usize, _id: ElementId) {
+        if let Some(root) = template.roots.get(index) {
+            self.visit_node(root);
+        }
+    }
+    fn replace_node_with(&mut self, _id: ElementId, _m: usize) {}
+    fn replace_placeholder_with_nodes(&mut self, _path: &'static [u8], _m: usize) {}
+    fn insert_nodes_after(&mut self, _id: ElementId, _m: usize) {}
+    fn insert_nodes_before(&mut self, _id: ElementId, _m: usize) {}
+    fn set_attribute(
+        &mut self,
+        name: &'static str,
+        _ns: Option<&'static str>,
+        value: &AttributeValue,
+        id: ElementId,
+    ) {
+        if name == "disabled" {
+            let is_disabled = match value {
+                AttributeValue::Bool(b) => *b,
+                AttributeValue::Text(s) => s != "false",
+                _ => false,
+            };
+            self.buttons.push((format!("id:{:?}", id), is_disabled));
+        }
+        if name == "style" {
+            if let AttributeValue::Text(s) = value {
+                self.styles.push(s.clone());
+            }
+        }
+    }
+    fn set_node_text(&mut self, value: &str, _id: ElementId) {
+        self.texts.push(value.to_string());
+    }
+    fn create_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+    fn remove_event_listener(&mut self, _name: &'static str, _id: ElementId) {}
+    fn remove_node(&mut self, _id: ElementId) {}
+    fn push_root(&mut self, _id: ElementId) {}
+}
+
+#[test]
+fn test_unlock_wait_dialog_countdown_disabled_state_and_styling() {
+    fn dialog_waiting() -> Element {
+        rsx! {
+            UnlockWaitDialog {
+                app_label: "YouTube".to_string(),
+                remaining_secs: 45,
+                error_message: None,
+                on_cancel: move |_| {},
+                on_unlock_one_session: move |_| {},
+                on_mark_normal: move |_| {},
+            }
+        }
+    }
+
+    fn dialog_ready() -> Element {
+        rsx! {
+            UnlockWaitDialog {
+                app_label: "YouTube".to_string(),
+                remaining_secs: 0,
+                error_message: Some("Disk full".to_string()),
+                on_cancel: move |_| {},
+                on_unlock_one_session: move |_| {},
+                on_mark_normal: move |_| {},
+            }
+        }
+    }
+
+    let mut waiting_dom = VirtualDom::new(dialog_waiting);
+    let mut waiting = ButtonCollector::default();
+    waiting_dom.rebuild(&mut waiting);
+    assert!(waiting.texts.iter().any(|t| t == "YouTube"));
+    assert!(waiting.texts.iter().any(|t| t == "45s"));
+    assert!(waiting.styles.iter().any(|s| s.contains("#121212")));
+    assert_eq!(waiting.is_disabled("Cancel"), Some(false));
+    let waiting_disabled_count = waiting.buttons.iter().filter(|(_, d)| *d).count();
+    assert_eq!(waiting_disabled_count, 2);
+
+    let mut ready_dom = VirtualDom::new(dialog_ready);
+    let mut ready = ButtonCollector::default();
+    ready_dom.rebuild(&mut ready);
+    assert!(ready.texts.iter().any(|t| t == "0s"));
+    assert!(ready.texts.iter().any(|t| t == "Disk full"));
+    assert!(ready.styles.iter().any(|s| s.contains("#e57373")));
+    let ready_disabled_count = ready.buttons.iter().filter(|(_, d)| *d).count();
+    assert_eq!(ready_disabled_count, 0);
 }

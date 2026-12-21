@@ -1,31 +1,39 @@
-//! Text-only policy management view for classifying apps as Normal, Work, Occasional, or Distracting.
+//! Text-only policy management view for classifying apps and managing `Distracting` unlock waits.
 
+use crate::components::UnlockWaitDialog;
 use dioxus::prelude::*;
-use unscreen_core::{AppPolicy, InstalledApp};
+use unscreen_core::{AppPolicy, InstalledApp, UnlockWait};
 
-/// Cycles app policy deterministically: `Normal -> Work -> Occasional -> Distracting -> Normal`.
+/// Cycles non-`Distracting` app policies: `Normal -> Work -> Occasional -> Distracting`.
+/// `Distracting` stays locked until completed through the foreground unlock wait modal.
 pub fn next_app_policy(policy: AppPolicy) -> AppPolicy {
     match policy {
         AppPolicy::Normal => AppPolicy::Work,
         AppPolicy::Work => AppPolicy::Occasional,
         AppPolicy::Occasional => AppPolicy::Distracting,
-        AppPolicy::Distracting => AppPolicy::Normal,
+        AppPolicy::Distracting => AppPolicy::Distracting,
     }
 }
 
-fn policy_label(policy: AppPolicy) -> (&'static str, &'static str) {
+fn policy_label(policy: AppPolicy, is_temporarily_unlocked: bool) -> (&'static str, &'static str) {
     match policy {
         AppPolicy::Work => ("Work", "#ffffff"),
         AppPolicy::Occasional => ("Occasional", "#aaaaaa"),
         AppPolicy::Normal => ("Normal", "#666666"),
+        AppPolicy::Distracting if is_temporarily_unlocked => ("Unlocked (1 session)", "#aaaaaa"),
         AppPolicy::Distracting => ("Distracting", "#e57373"),
     }
 }
 
 #[component]
 pub fn ManageAppsView(
-    apps: Vec<(InstalledApp, AppPolicy)>,
-    on_cycle_policy: EventHandler<InstalledApp>,
+    apps: Vec<(InstalledApp, AppPolicy, bool)>,
+    active_unlock_wait: Option<UnlockWait>,
+    unlock_wait_error: Option<String>,
+    on_tap_app: EventHandler<InstalledApp>,
+    on_cancel_unlock_wait: EventHandler<()>,
+    on_confirm_unlock_one_session: EventHandler<()>,
+    on_confirm_mark_normal: EventHandler<()>,
     on_back: EventHandler<()>,
 ) -> Element {
     rsx! {
@@ -48,7 +56,7 @@ pub fn ManageAppsView(
 
             p {
                 style: "font-size: 0.8rem; color: #666666; margin: 0 0 16px 0;",
-                "Tap an app to cycle: Normal -> Work -> Occasional -> Distracting"
+                "Tap to cycle: Normal -> Work -> Occasional -> Distracting (tap Distracting to unlock)"
             }
 
             div {
@@ -59,16 +67,17 @@ pub fn ManageAppsView(
                         "No apps available."
                     }
                 } else {
-                    for (app, policy) in apps.into_iter() {
+                    for (app, policy, is_temporarily_unlocked) in apps.into_iter() {
                         {
                             let key_str = format!("{}/{}", app.package_name, app.activity_name);
                             let label = app.label.clone();
-                            let (policy_text, policy_color) = policy_label(policy);
+                            let (policy_text, policy_color) =
+                                policy_label(policy, is_temporarily_unlocked);
                             rsx! {
                                 button {
                                     key: "{key_str}",
                                     style: "background-color: transparent; color: #ffffff; border: none; border-bottom: 1px solid #141414; display: flex; justify-content: space-between; align-items: center; padding: 14px 4px; font-size: 1rem; cursor: pointer; width: 100%;",
-                                    onclick: move |_| on_cycle_policy.call(app.clone()),
+                                    onclick: move |_| on_tap_app.call(app.clone()),
                                     span {
                                         style: "text-align: left;",
                                         "{label}"
@@ -79,6 +88,23 @@ pub fn ManageAppsView(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            if let Some(wait) = active_unlock_wait {
+                {
+                    let remaining_secs = wait.remaining_secs();
+                    let app_label = wait.app.label;
+                    rsx! {
+                        UnlockWaitDialog {
+                            app_label: app_label,
+                            remaining_secs: remaining_secs,
+                            error_message: unlock_wait_error,
+                            on_cancel: move |_| on_cancel_unlock_wait.call(()),
+                            on_unlock_one_session: move |_| on_confirm_unlock_one_session.call(()),
+                            on_mark_normal: move |_| on_confirm_mark_normal.call(()),
                         }
                     }
                 }

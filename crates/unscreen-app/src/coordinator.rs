@@ -5,7 +5,7 @@ use unscreen_core::{
     aggregate_daily_totals, sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary,
     DurationPreset, FocusSession, InstalledApp, JsonStore, LauncherConfig, LauncherNavEvent,
     PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionTickResult,
-    StorageError,
+    StorageError, UnlockResolution, UnlockWait,
 };
 
 /// Navigation routes for the minimalist launcher and focus views.
@@ -52,6 +52,12 @@ pub enum CoordinatorError {
     NoActiveSession,
     #[error("Invalid package name")]
     InvalidPackageName,
+    #[error("Unlock wait is required before changing a Distracting app policy")]
+    UnlockWaitRequired,
+    #[error("Unlock wait is not allowed for the requested app or state")]
+    UnlockWaitNotAllowed,
+    #[error("Unlock wait is not active or has not finished counting down")]
+    UnlockWaitNotReady,
 }
 
 /// Runtime coordinator managing focus session lifecycle, persistence, and platform services.
@@ -66,6 +72,7 @@ pub struct SessionCoordinator {
     current_route: ViewRoute,
     friction_dialog_open: bool,
     occasional_drawer_open: bool,
+    active_unlock_wait: Option<UnlockWait>,
 }
 
 impl SessionCoordinator {
@@ -82,6 +89,7 @@ impl SessionCoordinator {
             current_route: ViewRoute::Home,
             friction_dialog_open: false,
             occasional_drawer_open: false,
+            active_unlock_wait: None,
         }
     }
 
@@ -89,6 +97,18 @@ impl SessionCoordinator {
         self.current_route = ViewRoute::Home;
         self.friction_dialog_open = false;
         self.occasional_drawer_open = false;
+        self.active_unlock_wait = None;
+    }
+
+    fn relock_temporary_unlocks_if_any(&mut self) -> Result<(), CoordinatorError> {
+        if !self.launcher_config.has_temporary_unlocks() {
+            return Ok(());
+        }
+        let mut updated = self.launcher_config.clone();
+        updated.clear_temporary_unlocks();
+        self.store.save_launcher_config(&updated)?;
+        self.launcher_config = updated;
+        Ok(())
     }
 
     /// Operation Contract 7: Starts a new focus session.
@@ -184,30 +204,32 @@ impl SessionCoordinator {
         &mut self,
         current_epoch_secs: u64,
     ) -> Result<Option<SessionTickResult>, CoordinatorError> {
-        // B-02: Suspend state mutation while backgrounded to preserve active snapshot on disk.
         if !self.platform.is_foreground() {
             return Ok(None);
         }
 
-        let mut session = match self.active_session.take() {
-            Some(s) => s,
-            None => return Ok(None),
+        let Some(session) = self.active_session.as_ref() else {
+            if let Some(wait) = self.active_unlock_wait.as_mut() {
+                let _ = wait.evaluate_tick(current_epoch_secs);
+            }
+            return Ok(None);
         };
 
-        let result = session.evaluate_tick(current_epoch_secs);
+        let mut next_session = session.clone();
+        let result = next_session.evaluate_tick(current_epoch_secs);
 
         match result {
             SessionTickResult::Running { remaining_secs: _ } => {
-                self.active_session = Some(session);
+                self.active_session = Some(next_session);
                 Ok(Some(result))
             }
             SessionTickResult::Completed(log) => {
+                self.relock_temporary_unlocks_if_any()?;
                 let _ = self.platform.cancel_completion_alarm();
 
-                // Stale Resume Rule: <= 2s triggers sensory cues; > 2s suppresses them
                 if current_epoch_secs <= log.ended_at_epoch_secs + 2 {
-                    let trigger_gentle =
-                        !session.wake_up_alarm || self.platform.start_wakeup_alarm(log.id).is_err();
+                    let trigger_gentle = !next_session.wake_up_alarm
+                        || self.platform.start_wakeup_alarm(log.id).is_err();
                     if trigger_gentle {
                         let _ = self.platform.trigger_haptic();
                         let _ = self.platform.play_completion_sound();
@@ -229,12 +251,12 @@ impl SessionCoordinator {
         &mut self,
         current_epoch_secs: u64,
     ) -> Result<Option<SessionLog>, CoordinatorError> {
-        let session = match self.active_session.take() {
-            Some(s) => s,
-            None => return Ok(None),
+        let Some(session) = self.active_session.as_ref() else {
+            return Ok(None);
         };
 
-        let log = session.abandon(current_epoch_secs);
+        let log = session.clone().abandon(current_epoch_secs);
+        self.relock_temporary_unlocks_if_any()?;
         let _ = self.platform.cancel_completion_alarm();
         let _ = self.platform.stop_wakeup_alarm();
         self.store.append_log(&log)?;
@@ -254,13 +276,14 @@ impl SessionCoordinator {
         let snapshot = match self.store.load_active()? {
             Some(s) => s,
             None => {
-                // Preserve completed_session if operator is currently reviewing metrics
+                self.active_unlock_wait = None;
                 return Ok(SessionRestoreResult::Idle);
             }
         };
 
         match snapshot.reconcile_or_resume(current_epoch_secs) {
             SessionRestoreResult::CompletedJustNow(log) => {
+                self.relock_temporary_unlocks_if_any()?;
                 let _ = self.platform.cancel_completion_alarm();
                 self.store.append_log(&log)?;
                 self.store.clear_active()?;
@@ -281,6 +304,7 @@ impl SessionCoordinator {
             }
             SessionRestoreResult::Idle => {
                 self.active_session = None;
+                self.active_unlock_wait = None;
                 Ok(SessionRestoreResult::Idle)
             }
         }
@@ -346,6 +370,16 @@ impl SessionCoordinator {
         self.launcher_config.policy_for(package_name)
     }
 
+    /// Returns whether `package_name` currently holds an active single-session temporary unlock.
+    pub fn is_temporarily_unlocked(&self, package_name: &str) -> bool {
+        self.launcher_config.is_temporarily_unlocked(package_name)
+    }
+
+    /// Returns a reference to the active foreground unlock wait modal state, if any.
+    pub fn active_unlock_wait(&self) -> Option<&UnlockWait> {
+        self.active_unlock_wait.as_ref()
+    }
+
     /// Returns a reference to the current launcher configuration.
     pub fn launcher_config(&self) -> &LauncherConfig {
         &self.launcher_config
@@ -388,33 +422,41 @@ impl SessionCoordinator {
                 self.current_route != ViewRoute::Home
                     || self.friction_dialog_open
                     || self.occasional_drawer_open
+                    || self.active_unlock_wait.is_some()
             }
             LauncherNavEvent::Back => {
-                self.friction_dialog_open
+                self.active_unlock_wait.is_some()
+                    || self.friction_dialog_open
                     || self.completed_session.is_some()
                     || self.current_route != ViewRoute::Home
                     || self.occasional_drawer_open
             }
-            LauncherNavEvent::Pause => self.occasional_drawer_open,
-            LauncherNavEvent::Resume => false,
+            LauncherNavEvent::Pause => {
+                self.occasional_drawer_open || self.active_unlock_wait.is_some()
+            }
+            LauncherNavEvent::Resume => self.active_unlock_wait.is_some(),
         }
     }
 
-    /// Evaluates whether an automated 1Hz tick would mutate session state or complete.
+    /// Evaluates whether an automated tick would mutate active session or unlock wait state.
     pub fn should_tick(&self, now_secs: u64) -> bool {
         if !self.is_foreground() {
             return false;
         }
-        let Some(session) = &self.active_session else {
-            return false;
-        };
-        let mut sim = session.clone();
-        match sim.evaluate_tick(now_secs) {
-            SessionTickResult::Completed(_) => true,
-            SessionTickResult::Running { remaining_secs } => {
-                remaining_secs != session.last_known_remaining_secs
-            }
+        if let Some(session) = &self.active_session {
+            let mut sim = session.clone();
+            return match sim.evaluate_tick(now_secs) {
+                SessionTickResult::Completed(_) => true,
+                SessionTickResult::Running { remaining_secs } => {
+                    remaining_secs != session.last_known_remaining_secs
+                }
+            };
         }
+        if let Some(wait) = &self.active_unlock_wait {
+            let mut sim = wait.clone();
+            return sim.evaluate_tick(now_secs) != wait.last_known_remaining_secs;
+        }
+        false
     }
 
     /// Navigates to `route`, rejecting `ManageApps` during focus and `AllApps` while idle.
@@ -427,6 +469,9 @@ impl SessionCoordinator {
         }
         if route != ViewRoute::Home {
             self.occasional_drawer_open = false;
+        }
+        if route != ViewRoute::ManageApps {
+            self.active_unlock_wait = None;
         }
         self.current_route = route;
         Ok(())
@@ -444,7 +489,7 @@ impl SessionCoordinator {
     }
 
     /// OC-L2: Returns installed apps partitioned into `work_apps`, `occasional_apps`, and `all_apps`,
-    /// returning empty lists while idle and filtering out `Distracting` apps during focus.
+    /// returning empty lists while idle and exposing `Distracting` apps in `all_apps` only when temporarily unlocked.
     pub fn visible_apps(&self) -> VisibleApps {
         if self.active_session.is_none() {
             return VisibleApps::default();
@@ -454,21 +499,33 @@ impl SessionCoordinator {
 
         for app in &self.installed_apps {
             let policy = self.launcher_config.policy_for(&app.package_name);
-            if policy == AppPolicy::Distracting {
-                continue;
-            }
             match policy {
-                AppPolicy::Work => visible.work_apps.push(app.clone()),
-                AppPolicy::Occasional => visible.occasional_apps.push(app.clone()),
-                AppPolicy::Normal | AppPolicy::Distracting => {}
+                AppPolicy::Work => {
+                    visible.work_apps.push(app.clone());
+                    visible.all_apps.push(app.clone());
+                }
+                AppPolicy::Occasional => {
+                    visible.occasional_apps.push(app.clone());
+                    visible.all_apps.push(app.clone());
+                }
+                AppPolicy::Normal => {
+                    visible.all_apps.push(app.clone());
+                }
+                AppPolicy::Distracting => {
+                    if self
+                        .launcher_config
+                        .is_temporarily_unlocked(&app.package_name)
+                    {
+                        visible.all_apps.push(app.clone());
+                    }
+                }
             }
-            visible.all_apps.push(app.clone());
         }
 
         visible
     }
 
-    /// OC-L3: Updates and atomically persists the policy for `package_name`.
+    /// OC-L3: Updates and atomically persists the policy for `package_name`, blocking direct exits from `Distracting`.
     pub fn set_app_policy(
         &mut self,
         package_name: &str,
@@ -480,6 +537,13 @@ impl SessionCoordinator {
         if self.active_session.is_some() {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
+        let current = self.launcher_config.policy_for(package_name);
+        if current == AppPolicy::Distracting && policy != AppPolicy::Distracting {
+            return Err(CoordinatorError::UnlockWaitRequired);
+        }
+        if current == policy {
+            return Ok(());
+        }
 
         let mut updated = self.launcher_config.clone();
         updated.set_policy(package_name, policy);
@@ -488,12 +552,16 @@ impl SessionCoordinator {
         Ok(())
     }
 
-    /// OC-L4: Requests launching `app`, enforcing active-session gating and `Distracting` block.
+    /// OC-L4: Requests launching `app`, enforcing active-session gating and locked `Distracting` block.
     pub fn request_app_launch(&mut self, app: InstalledApp) -> Result<(), CoordinatorError> {
         if self.active_session.is_none() {
             return Err(CoordinatorError::NoActiveSession);
         }
-        if self.launcher_config.policy_for(&app.package_name) == AppPolicy::Distracting {
+        if self.launcher_config.policy_for(&app.package_name) == AppPolicy::Distracting
+            && !self
+                .launcher_config
+                .is_temporarily_unlocked(&app.package_name)
+        {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
 
@@ -509,8 +577,12 @@ impl SessionCoordinator {
         self.reset_navigation_state();
     }
 
-    /// OC-L7: Handles Android Back press across modals, completion screen, and sub-views.
+    /// OC-L7: Handles Android Back press across unlock wait, friction dialog, completion screen, and sub-views.
     pub fn on_back_pressed(&mut self) {
+        if self.active_unlock_wait.is_some() {
+            self.active_unlock_wait = None;
+            return;
+        }
         if self.friction_dialog_open {
             self.friction_dialog_open = false;
             return;
@@ -529,9 +601,90 @@ impl SessionCoordinator {
         }
     }
 
-    /// OC-L8: Handles activity `onPause` by collapsing the Occasional apps drawer.
+    /// OC-L8: Handles activity `onPause` by collapsing the Occasional drawer and cancelling any active unlock wait.
     pub fn on_pause_lifecycle(&mut self) {
         self.occasional_drawer_open = false;
+        self.active_unlock_wait = None;
+    }
+
+    /// OC-L10: Opens the 60-second foreground-only unlock wait modal for a locked `Distracting` app while idle.
+    pub fn begin_unlock_wait(
+        &mut self,
+        app: InstalledApp,
+        now_secs: u64,
+    ) -> Result<(), CoordinatorError> {
+        if app.package_name.trim().is_empty() {
+            return Err(CoordinatorError::InvalidPackageName);
+        }
+        if self.active_session.is_some() {
+            return Err(CoordinatorError::BlockedDuringFocus);
+        }
+        let policy = self.launcher_config.policy_for(&app.package_name);
+        if self.active_unlock_wait.is_some()
+            || policy != AppPolicy::Distracting
+            || self
+                .launcher_config
+                .is_temporarily_unlocked(&app.package_name)
+        {
+            return Err(CoordinatorError::UnlockWaitNotAllowed);
+        }
+        self.active_unlock_wait = Some(UnlockWait::start(app, now_secs));
+        Ok(())
+    }
+
+    /// OC-L10: Dismisses any active unlock wait modal and discards its elapsed countdown progress.
+    pub fn cancel_unlock_wait(&mut self) {
+        self.active_unlock_wait = None;
+    }
+
+    /// OC-L10: Commits the selected resolution after the active foreground unlock wait reaches zero seconds.
+    pub fn confirm_unlock_wait(
+        &mut self,
+        resolution: UnlockResolution,
+    ) -> Result<(), CoordinatorError> {
+        if self.active_session.is_some() {
+            return Err(CoordinatorError::BlockedDuringFocus);
+        }
+        let Some(wait) = self.active_unlock_wait.as_ref() else {
+            return Err(CoordinatorError::UnlockWaitNotReady);
+        };
+        if !wait.is_ready() {
+            return Err(CoordinatorError::UnlockWaitNotReady);
+        }
+
+        let pkg = wait.app.package_name.clone();
+        let mut updated = self.launcher_config.clone();
+        match resolution {
+            UnlockResolution::TemporaryOneSession => {
+                updated.grant_temporary_unlock(&pkg);
+            }
+            UnlockResolution::PermanentNormal => {
+                updated.set_policy(&pkg, AppPolicy::Normal);
+            }
+        }
+        self.store.save_launcher_config(&updated)?;
+        self.launcher_config = updated;
+        self.active_unlock_wait = None;
+        Ok(())
+    }
+
+    /// OC-L11: Immediately revokes an active temporary unlock for `package_name` while idle.
+    pub fn revoke_temporary_unlock(&mut self, package_name: &str) -> Result<(), CoordinatorError> {
+        if package_name.trim().is_empty() {
+            return Err(CoordinatorError::InvalidPackageName);
+        }
+        if self.active_session.is_some() {
+            return Err(CoordinatorError::BlockedDuringFocus);
+        }
+        if !self.launcher_config.is_temporarily_unlocked(package_name) {
+            return Ok(());
+        }
+
+        let mut updated = self.launcher_config.clone();
+        updated.revoke_temporary_unlock(package_name);
+        self.store.save_launcher_config(&updated)?;
+        self.launcher_config = updated;
+        Ok(())
     }
 }
 
@@ -582,7 +735,7 @@ fn handle_nav_event<H: NavCoordinatorHost>(host: &mut H, event: LauncherNavEvent
         LauncherNavEvent::Home => c.on_home_pressed(),
         LauncherNavEvent::Back => c.on_back_pressed(),
         LauncherNavEvent::Pause => c.on_pause_lifecycle(),
-        LauncherNavEvent::Resume => {}
+        LauncherNavEvent::Resume => c.cancel_unlock_wait(),
     });
 }
 

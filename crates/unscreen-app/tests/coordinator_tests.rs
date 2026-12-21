@@ -542,6 +542,13 @@ fn test_launcher_oc_l2_and_oc_l3_policy_persistence_and_focus_filtering() {
         restarted.navigate_to(ViewRoute::ManageApps),
         Err(CoordinatorError::BlockedDuringFocus)
     ));
+
+    restarted.abandon(1100).expect("abandon session");
+    assert!(matches!(
+        restarted.set_app_policy("com.youtube", AppPolicy::Normal),
+        Err(CoordinatorError::UnlockWaitRequired)
+    ));
+    assert_eq!(restarted.app_policy("com.youtube"), AppPolicy::Distracting);
 }
 
 #[test]
