@@ -20,6 +20,8 @@ Date: 2026-12-01
 
 Amends: [ADR-004](adr-004-minimalist-launcher-architecture.md) (Sections 2–3 `foreground_epoch` and Sections 4–5).
 
+Amended on 2026-12-22 by [ADR-008](adr-008-distracting-unlock-wait-and-auto-relock.md) (D2, D4, and I2).
+
 ## Context
 
 Under [ADR-004](adr-004-minimalist-launcher-architecture.md), idle `Home` (`PresetPickerView`) displayed `Pinned` apps and `All Apps` alongside focus presets and grouped all quick-launch apps under a single `Pinned` tier. Daily-driver usage showed that idle launch entries enabled opening apps without committing to a focus session, while a flat `Pinned` list mixed primary work apps with occasional utilities. Once app launching is gated behind an active `FocusSession` and `Distracting` apps remain hard-hidden during focus, the idle 5-second `DeliberatePause` path becomes unreachable.

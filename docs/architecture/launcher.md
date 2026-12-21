@@ -371,14 +371,3 @@ pub trait NavCoordinatorHost {
 1. **Wait Initiation & Tick (`ManageAppsView` -> `SessionCoordinator` -> `UnlockWaitDialog`):** While idle, user taps locked `YouTube`. `begin_unlock_wait` validates preconditions (`OC-L10`) and sets `active_unlock_wait = Some(UnlockWait::start(app, now_secs))`. The 500ms foreground loop in `App()` calls `reconcile_nav_wakeup` -> `should_tick(now_secs)` -> `tick(now_secs)` to decrement `last_known_remaining_secs` monotonically without `FLAG_KEEP_SCREEN_ON`. Any `Pause`/`Resume`/`Home`/`Back` event drained beforehand clears `active_unlock_wait`.
 2. **Confirmation (`UnlockWaitDialog` -> `SessionCoordinator` -> `JsonStore`):** At `0`s, user taps `Unlock for 1 Session`. `confirm_unlock_wait(TemporaryOneSession)` stages `temporary_unlocks.insert("com.example.youtube")`, persists atomically via `JsonStore::save_launcher_config`, commits state, and clears `active_unlock_wait`. `ManageAppsView` renders `"Unlocked (1 session)"`.
 3. **Launch & Auto-Relock (`ActiveSessionView` / `AllAppsView` -> `OC-L12`):** User starts a 30-minute session (`visible_apps().all_apps` includes `YouTube`; `work_apps`/`occasional_apps` exclude it) and launches it via `request_app_launch`. When the session completes (foreground `tick` or `restore_on_launch`) or is abandoned (`abandon`), `SessionCoordinator` persists cleared `temporary_unlocks` atomically before cancelling alarms, recording history, clearing `active_session.json`, or clearing `self.active_session`.
-
----
-
-## Pending ADR Supersessions
-
-*(Temporary section for HIL #2 review — remove in Stage 5 once the post-implementation `accepted` ADR amends `ADR-006` after Gate 2 verification.)*
-
-This living architecture intentionally amends the following clauses of accepted [`ADR-006`](../decisions/adr-006-session-gated-launcher-and-work-occasional-split.md):
-
-- **D2** (`ManageAppsView` direct `Distracting -> Normal` cycle): replaced by asymmetric 60-second foreground-only `UnlockWait` plus 1-tap `Temporary Unlock` revocation (`L4`, `L12`, `OC-L3`, `OC-L10`, `OC-L11`).
-- **D4** and **I2** (`Distracting` apps never launchable in any coordinator state): amended to permit launching a `Distracting` app solely during the next active focus session while it holds an active `Temporary Unlock` earned via a completed 60-second `UnlockWait`, with fail-closed auto-relock on session termination (`L6`, `L13`, `OC-L2`, `OC-L4`, `OC-L12`).
