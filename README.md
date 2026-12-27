@@ -82,7 +82,7 @@ See the [Glass Surface Map](docs/ui/surface-map/README.md) for mapped UI surface
 
 All design decisions, specifications, and verification records live in `docs/`:
 - **Requirements (Layer 2a)**: [Focus Timer Requirements](docs/requirements/unscreen.md) | [Minimalist Launcher Requirements](docs/requirements/launcher.md)
-- **Architecture (Layer 2b)**: [Minimalist Launcher Architecture](docs/architecture/launcher.md) | [Post-Resume Freeze Investigation](docs/architecture/investigations/post-resume-webview-freeze.md) | [Core Behavior Contract (Legacy)](docs/contracts/unscreen.md)
+- **Architecture (Layer 2b)**: [Core Architecture & Contracts](docs/architecture/unscreen.md) | [Wake-Up Alarm Architecture](docs/architecture/wakeup-alarm.md) | [Minimalist Launcher Architecture](docs/architecture/launcher.md) | [Post-Resume Freeze Investigation](docs/architecture/investigations/post-resume-webview-freeze.md)
 - **Architecture Decision Records (Layer 3)**:
   - [ADR-001 Cross-Platform Architecture](docs/decisions/adr-001-cross-platform-architecture.md)
   - [ADR-002 Canonical Dioxus Mobile Architecture](docs/decisions/adr-002-canonical-dioxus-mobile-architecture.md)
