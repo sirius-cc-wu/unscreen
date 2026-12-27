@@ -212,9 +212,6 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
     assert!(mock_platform.trigger_haptic().is_ok());
     assert_eq!(*mock_platform.haptic_count.lock().unwrap(), 1);
 
-    assert!(mock_platform.play_completion_sound().is_ok());
-    assert_eq!(*mock_platform.sound_count.lock().unwrap(), 1);
-
     assert!(mock_platform.cancel_notification().is_ok());
     assert_eq!(*mock_platform.notification_cancel_count.lock().unwrap(), 1);
 

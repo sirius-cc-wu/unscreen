@@ -609,7 +609,6 @@ fn test_auto_relock_storage_failure_is_fail_closed_and_retries_cleanly() {
     assert!(h.coord.load_history().expect("history").is_empty());
     assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
     assert_eq!(*h.platform.haptic_count.lock().unwrap(), 0);
-    assert_eq!(*h.platform.sound_count.lock().unwrap(), 0);
 
     assert!(matches!(
         h.coord.abandon(2200),

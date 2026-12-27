@@ -1,4 +1,4 @@
-//! Abstract platform services port for hardware-level operations (alarms, haptics, sounds).
+//! Abstract platform services port for hardware-level operations (alarms, haptics, notifications).
 
 use crate::models::{CompletionAlarmMode, InstalledApp, SessionId};
 use std::collections::VecDeque;
@@ -39,8 +39,6 @@ pub enum PlatformError {
     Alarm(String),
     #[error("Haptic feedback failed: {0}")]
     Haptics(String),
-    #[error("Audio playback failed: {0}")]
-    Audio(String),
     #[error("Notification error: {0}")]
     Notification(String),
     #[error("Permission denied: {0}")]
@@ -80,9 +78,6 @@ pub trait PlatformServices: Send + Sync {
     /// Triggers the non-jarring completion haptic vibration pattern.
     fn trigger_haptic(&self) -> Result<(), PlatformError>;
 
-    /// Plays the subtle completion chime sound.
-    fn play_completion_sound(&self) -> Result<(), PlatformError>;
-
     /// Cancels active completion notifications.
     fn cancel_notification(&self) -> Result<(), PlatformError>;
 
@@ -121,7 +116,6 @@ pub struct MockPlatformServices {
     pub scheduled_alarms: Mutex<Vec<(SessionId, u64, CompletionAlarmMode)>>,
     pub alarm_cancel_count: Mutex<usize>,
     pub haptic_count: Mutex<usize>,
-    pub sound_count: Mutex<usize>,
     pub notification_cancel_count: Mutex<usize>,
     pub wakeup_alarm_started: Mutex<Vec<SessionId>>,
     pub wakeup_alarm_stop_count: Mutex<usize>,
@@ -143,7 +137,6 @@ impl Default for MockPlatformServices {
             scheduled_alarms: Mutex::new(Vec::new()),
             alarm_cancel_count: Mutex::new(0),
             haptic_count: Mutex::new(0),
-            sound_count: Mutex::new(0),
             notification_cancel_count: Mutex::new(0),
             wakeup_alarm_started: Mutex::new(Vec::new()),
             wakeup_alarm_stop_count: Mutex::new(0),
@@ -273,11 +266,6 @@ impl PlatformServices for MockPlatformServices {
 
     fn trigger_haptic(&self) -> Result<(), PlatformError> {
         *self.haptic_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        Ok(())
-    }
-
-    fn play_completion_sound(&self) -> Result<(), PlatformError> {
-        *self.sound_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
     }
 

@@ -198,8 +198,8 @@ impl SessionCoordinator {
 
     /// Operation Contract 5: Evaluates a 1Hz periodic tick or foreground wake event.
     ///
-    /// Stale Resume Rule: <= 2s past expiration triggers live audio/haptic cues;
-    /// > 2s suppresses sensory cues (assumes background alarm already sounded).
+    /// Stale Resume Rule: <= 2s past expiration triggers live haptic or wake-up cues;
+    /// > 2s suppresses sensory cues (assumes background alarm already fired).
     pub fn tick(
         &mut self,
         current_epoch_secs: u64,
@@ -232,7 +232,6 @@ impl SessionCoordinator {
                         || self.platform.start_wakeup_alarm(log.id).is_err();
                     if trigger_gentle {
                         let _ = self.platform.trigger_haptic();
-                        let _ = self.platform.play_completion_sound();
                     }
                 }
 

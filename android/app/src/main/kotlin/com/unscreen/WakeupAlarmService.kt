@@ -453,19 +453,7 @@ class WakeupAlarmService : Service() {
         try {
             val notificationManager =
                 getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (notificationManager.getNotificationChannel(CompletionAlarmReceiver.CHANNEL_ID) == null) {
-                    val channel = NotificationChannel(
-                        CompletionAlarmReceiver.CHANNEL_ID,
-                        "Focus Session Alerts",
-                        NotificationManager.IMPORTANCE_HIGH
-                    ).apply {
-                        description = "Notifies when a focus session completes"
-                        enableVibration(true)
-                    }
-                    notificationManager.createNotificationChannel(channel)
-                }
-            }
+            CompletionAlarmReceiver.ensureCompletionChannel(notificationManager)
 
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -489,7 +477,6 @@ class WakeupAlarmService : Service() {
 
             notificationManager.notify(CompletionAlarmReceiver.NOTIFICATION_ID, notification)
         } catch (_: Exception) {
-            // Suppress notification errors
         }
     }
 }

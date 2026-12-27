@@ -6,22 +6,39 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.media.Ringtone;
-import android.media.RingtoneManager;
-import android.net.Uri;
+import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.PowerManager;
+import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
 public class CompletionAlarmReceiver extends BroadcastReceiver {
-    public static final String CHANNEL_ID = "unscreen_completion_channel_v2";
+    public static final String CHANNEL_ID = "unscreen_completion_channel_v3";
     public static final int NOTIFICATION_ID = 1001;
     public static final String ACTION_SESSION_COMPLETED = "com.unscreen.ACTION_SESSION_COMPLETED";
     public static final String ACTION_STOP_WAKEUP_ALARM = "com.unscreen.ACTION_STOP_WAKEUP_ALARM";
+
+    public static void ensureCompletionChannel(NotificationManager notificationManager) {
+        if (notificationManager == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        notificationManager.deleteNotificationChannel("unscreen_completion_channel");
+        notificationManager.deleteNotificationChannel("unscreen_completion_channel_v2");
+        NotificationChannel channel = new NotificationChannel(
+            CHANNEL_ID,
+            "Focus Session Alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("Notifies when a focus session completes");
+        channel.setSound(null, null);
+        channel.enableVibration(false);
+        notificationManager.createNotificationChannel(channel);
+    }
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -33,13 +50,11 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
         if (!ACTION_SESSION_COMPLETED.equals(action)) {
             return;
         }
-
-        // If app is currently foregrounded, live UI tick handles sensory feedback (ADR-001 INV-04)
         if (MainActivity.IS_FOREGROUNDED) {
             return;
         }
 
-        boolean wakeUpAlarm = intent != null && intent.getBooleanExtra("wake_up_alarm", false);
+        boolean wakeUpAlarm = intent.getBooleanExtra("wake_up_alarm", false);
         if (wakeUpAlarm) {
             long sessionId = intent.getLongExtra(WakeupAlarmService.EXTRA_SESSION_ID, -1L);
             if (sessionId == -1L
@@ -61,28 +76,13 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
                 PowerManager.PARTIAL_WAKE_LOCK,
                 "unscreen:completion_alarm_wakelock"
             );
-            wakeLock.acquire(5000); // 5 seconds partial wake lock (releases automatically)
+            wakeLock.acquire(5000);
         }
 
-        NotificationManager notificationManager =
-            (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (notificationManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            notificationManager.deleteNotificationChannel("unscreen_completion_channel");
-        }
+        triggerVibration(context);
 
-        NotificationChannel registered = (notificationManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-            ? notificationManager.getNotificationChannel(CHANNEL_ID)
-            : null;
-        boolean channelAudible = (registered == null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && registered.getImportance() >= NotificationManager.IMPORTANCE_DEFAULT));
-
-        if (NotificationManagerCompat.from(context).areNotificationsEnabled() && channelAudible) {
+        if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
             postNotification(context);
-        } else {
-            triggerVibration(context);
-            playNotificationSound(context);
-            if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
-                postNotification(context);
-            }
         }
     }
 
@@ -99,32 +99,25 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
             if (vibrator == null) {
                 vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
             }
+            if (vibrator == null || !vibrator.hasVibrator()) {
+                return;
+            }
 
-            if (vibrator != null && vibrator.hasVibrator()) {
-                long[] pattern = {0, 250, 150, 250};
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    VibrationEffect effect = VibrationEffect.createWaveform(pattern, -1);
-                    vibrator.vibrate(effect);
-                } else {
-                    vibrator.vibrate(pattern, -1);
-                }
+            long[] pattern = {0L, 350L, 150L, 350L, 150L, 500L};
+            VibrationEffect effect = VibrationEffect.createWaveform(pattern, -1);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                VibrationAttributes attrs = new VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_ALARM)
+                    .build();
+                vibrator.vibrate(effect, attrs);
+            } else {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+                vibrator.vibrate(effect, attrs);
             }
         } catch (Exception e) {
-            // Suppress vibration errors
-        }
-    }
-
-    private void playNotificationSound(Context context) {
-        try {
-            Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-            if (soundUri != null) {
-                Ringtone ringtone = RingtoneManager.getRingtone(context, soundUri);
-                if (ringtone != null) {
-                    ringtone.play();
-                }
-            }
-        } catch (Exception e) {
-            // Suppress audio playback errors
         }
     }
 
@@ -136,15 +129,7 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
                 return;
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                CharSequence name = "Focus Session Alerts";
-                String description = "Notifies when a focus session completes";
-                int importance = NotificationManager.IMPORTANCE_HIGH;
-                NotificationChannel channel = new NotificationChannel(CHANNEL_ID, name, importance);
-                channel.setDescription(description);
-                channel.enableVibration(true);
-                notificationManager.createNotificationChannel(channel);
-            }
+            ensureCompletionChannel(notificationManager);
 
             Intent openIntent = new Intent(context, MainActivity.class);
             openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -155,26 +140,16 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
 
-            android.app.Notification.Builder builder;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                builder = new android.app.Notification.Builder(context, CHANNEL_ID);
-            } else {
-                builder = new android.app.Notification.Builder(context);
-            }
-
-            builder.setSmallIcon(R.drawable.ic_notification)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("Focus Session Complete")
                 .setContentText("Well done! Your focus session has concluded.")
                 .setContentIntent(contentPendingIntent)
-                .setAutoCancel(true);
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                builder.setPriority(android.app.Notification.PRIORITY_HIGH);
-            }
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH);
 
             notificationManager.notify(NOTIFICATION_ID, builder.build());
         } catch (Exception e) {
-            // Suppress notification errors
         }
     }
 }

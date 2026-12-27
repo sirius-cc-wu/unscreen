@@ -3,8 +3,7 @@
 //! Enforces:
 //! - ADR-001 & ADR-002 INV-04 (Alarm Port, Permissions & Sensory Isolation)
 //! - AlarmManager.setExactAndAllowWhileIdle with PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-//! - Non-jarring haptics via Vibrator
-//! - Ringtone chime via RingtoneManager
+//! - Non-jarring 3-pulse USAGE_ALARM haptics via VibratorManager / Vibrator
 //! - Notification cancellation via NotificationManager
 //! - Storage resolution via Context.getFilesDir()
 //! - Safe single-operation JNI discipline with fail-closed exception handling
@@ -305,6 +304,171 @@ fn cancel_existing_alarm_slot(
     Ok(())
 }
 
+/// Finite 3-pulse vibration waveform for baseline Gentle completion (`AW7`).
+const GENTLE_WAVEFORM: [i64; 6] = [0, 350, 150, 350, 150, 500];
+
+/// Reads `android.os.Build.VERSION.SDK_INT`.
+fn read_sdk_int(env: &mut jni::JNIEnv) -> Result<i32, AndroidJniError> {
+    let build_version_class = jcall(env, |e| e.find_class("android/os/Build$VERSION"))?;
+    let sdk_int = jcall(env, |e| {
+        e.get_static_field(&build_version_class, "SDK_INT", "I")
+    })?
+    .i()?;
+    Ok(sdk_int)
+}
+
+/// Resolves the device `Vibrator` via `VibratorManager` on API 31+ with `VIBRATOR_SERVICE` fallback.
+fn get_vibrator<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &JObject,
+    sdk_int: i32,
+) -> Result<JObject<'local>, AndroidJniError> {
+    if sdk_int >= 31 {
+        let vm_service_str = jcall(env, |e| e.new_string("vibrator_manager"))?;
+        let vibrator_manager = jcall(env, |e| {
+            e.call_method(
+                context,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&vm_service_str.into())],
+            )
+        })?
+        .l()?;
+        if !vibrator_manager.as_raw().is_null() {
+            let vibrator = jcall(env, |e| {
+                e.call_method(
+                    &vibrator_manager,
+                    "getDefaultVibrator",
+                    "()Landroid/os/Vibrator;",
+                    &[],
+                )
+            })?
+            .l()?;
+            if !vibrator.as_raw().is_null() {
+                return Ok(vibrator);
+            }
+        }
+    }
+
+    let vibrator_service_str = jcall(env, |e| e.new_string("vibrator"))?;
+    let vibrator = jcall(env, |e| {
+        e.call_method(
+            context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(&vibrator_service_str.into())],
+        )
+    })?
+    .l()?;
+    Ok(vibrator)
+}
+
+/// Builds the non-looping 3-pulse `VibrationEffect` waveform.
+fn create_gentle_vibration_effect<'local>(
+    env: &mut jni::JNIEnv<'local>,
+) -> Result<JObject<'local>, AndroidJniError> {
+    let pattern = jcall(env, |e| e.new_long_array(GENTLE_WAVEFORM.len() as i32))?;
+    jcall(env, |e| {
+        e.set_long_array_region(&pattern, 0, &GENTLE_WAVEFORM)
+    })?;
+    let effect_class = jcall(env, |e| e.find_class("android/os/VibrationEffect"))?;
+    let pattern_obj: JObject = pattern.into();
+    let effect = jcall(env, |e| {
+        e.call_static_method(
+            &effect_class,
+            "createWaveform",
+            "([JI)Landroid/os/VibrationEffect;",
+            &[JValue::Object(&pattern_obj), JValue::Int(-1)],
+        )
+    })?
+    .l()?;
+    Ok(effect)
+}
+
+/// Dispatches `effect` with `USAGE_ALARM` attributes via `VibrationAttributes` (API 33+) or `AudioAttributes` (API 30–32).
+fn vibrate_with_alarm_usage(
+    env: &mut jni::JNIEnv,
+    vibrator: &JObject,
+    effect: &JObject,
+    sdk_int: i32,
+) -> Result<(), AndroidJniError> {
+    if sdk_int >= 33 {
+        let attrs_class = jcall(env, |e| e.find_class("android/os/VibrationAttributes"))?;
+        let usage_alarm = jcall(env, |e| {
+            e.get_static_field(&attrs_class, "USAGE_ALARM", "I")
+        })?
+        .i()?;
+        let builder_class = jcall(env, |e| {
+            e.find_class("android/os/VibrationAttributes$Builder")
+        })?;
+        let builder = jcall(env, |e| e.new_object(&builder_class, "()V", &[]))?;
+        let _ = jcall(env, |e| {
+            e.call_method(
+                &builder,
+                "setUsage",
+                "(I)Landroid/os/VibrationAttributes$Builder;",
+                &[JValue::Int(usage_alarm)],
+            )
+        })?;
+        let attrs = jcall(env, |e| {
+            e.call_method(&builder, "build", "()Landroid/os/VibrationAttributes;", &[])
+        })?
+        .l()?;
+        let _ = jcall(env, |e| {
+            e.call_method(
+                vibrator,
+                "vibrate",
+                "(Landroid/os/VibrationEffect;Landroid/os/VibrationAttributes;)V",
+                &[JValue::Object(effect), JValue::Object(&attrs)],
+            )
+        })?;
+        return Ok(());
+    }
+
+    let attrs_class = jcall(env, |e| e.find_class("android/media/AudioAttributes"))?;
+    let usage_alarm = jcall(env, |e| {
+        e.get_static_field(&attrs_class, "USAGE_ALARM", "I")
+    })?
+    .i()?;
+    let content_type = jcall(env, |e| {
+        e.get_static_field(&attrs_class, "CONTENT_TYPE_SONIFICATION", "I")
+    })?
+    .i()?;
+    let builder_class = jcall(env, |e| {
+        e.find_class("android/media/AudioAttributes$Builder")
+    })?;
+    let builder = jcall(env, |e| e.new_object(&builder_class, "()V", &[]))?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            &builder,
+            "setUsage",
+            "(I)Landroid/media/AudioAttributes$Builder;",
+            &[JValue::Int(usage_alarm)],
+        )
+    })?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            &builder,
+            "setContentType",
+            "(I)Landroid/media/AudioAttributes$Builder;",
+            &[JValue::Int(content_type)],
+        )
+    })?;
+    let attrs = jcall(env, |e| {
+        e.call_method(&builder, "build", "()Landroid/media/AudioAttributes;", &[])
+    })?
+    .l()?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            vibrator,
+            "vibrate",
+            "(Landroid/os/VibrationEffect;Landroid/media/AudioAttributes;)V",
+            &[JValue::Object(effect), JValue::Object(&attrs)],
+        )
+    })?;
+    Ok(())
+}
+
 /// Resolves the internal storage directory on Android (`Context.getFilesDir()`).
 pub fn get_files_dir() -> Result<PathBuf, PlatformError> {
     with_env_and_context(|env, context| {
@@ -538,12 +702,7 @@ impl PlatformServices for AndroidPlatformServices {
     /// Best-effort check on Android 14+ (API 34+) to open full-screen intent settings if not yet granted.
     fn ensure_full_screen_intent_permission(&self) {
         let _ = with_env_and_context(|env, context| {
-            let build_version_class = jcall(env, |e| e.find_class("android/os/Build$VERSION"))?;
-            let sdk_int = jcall(env, |e| {
-                e.get_static_field(&build_version_class, "SDK_INT", "I")
-            })?
-            .i()?;
-            if sdk_int < 34 {
+            if read_sdk_int(env)? < 34 {
                 return Ok(());
             }
 
@@ -645,67 +804,25 @@ impl PlatformServices for AndroidPlatformServices {
         .map_err(|e| PlatformError::Alarm(format!("cancel_completion_alarm: {e}")))
     }
 
-    /// Triggers non-jarring haptic feedback via Android Vibrator service.
+    /// Triggers finite 3-pulse `USAGE_ALARM` haptic feedback via Android `VibratorManager` / `Vibrator`.
     fn trigger_haptic(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let vibrator_service_str = jcall(env, |e| e.new_string("vibrator"))?;
-            let vibrator = jcall(env, |e| {
-                e.call_method(
-                    context,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(&vibrator_service_str.into())],
-                )
-            })?
-            .l()?;
-
-            if !vibrator.as_raw().is_null() {
-                jcall(env, |e| {
-                    e.call_method(&vibrator, "vibrate", "(J)V", &[JValue::Long(400)])
-                })?;
+            let sdk_int = read_sdk_int(env)?;
+            let vibrator = get_vibrator(env, context, sdk_int)?;
+            if vibrator.as_raw().is_null() {
+                return Ok(());
             }
 
-            Ok(())
+            let has_vibrator =
+                jcall(env, |e| e.call_method(&vibrator, "hasVibrator", "()Z", &[]))?.z()?;
+            if !has_vibrator {
+                return Ok(());
+            }
+
+            let effect = create_gentle_vibration_effect(env)?;
+            vibrate_with_alarm_usage(env, &vibrator, &effect, sdk_int)
         })
         .map_err(|e| PlatformError::Haptics(format!("trigger_haptic: {e}")))
-    }
-
-    /// Plays subtle completion notification chime via `RingtoneManager`.
-    fn play_completion_sound(&self) -> Result<(), PlatformError> {
-        with_env_and_context(|env, context| {
-            let ringtone_manager_class =
-                jcall(env, |e| e.find_class("android/media/RingtoneManager"))?;
-
-            // RingtoneManager.TYPE_NOTIFICATION = 2
-            let uri = jcall(env, |e| {
-                e.call_static_method(
-                    &ringtone_manager_class,
-                    "getDefaultUri",
-                    "(I)Landroid/net/Uri;",
-                    &[JValue::Int(2)],
-                )
-            })?
-            .l()?;
-
-            if !uri.as_raw().is_null() {
-                let ringtone = jcall(env, |e| {
-                    e.call_static_method(
-                        &ringtone_manager_class,
-                        "getRingtone",
-                        "(Landroid/content/Context;Landroid/net/Uri;)Landroid/media/Ringtone;",
-                        &[JValue::Object(context), JValue::Object(&uri)],
-                    )
-                })?
-                .l()?;
-
-                if !ringtone.as_raw().is_null() {
-                    jcall(env, |e| e.call_method(&ringtone, "play", "()V", &[]))?;
-                }
-            }
-
-            Ok(())
-        })
-        .map_err(|e| PlatformError::Audio(format!("play_completion_sound: {e}")))
     }
 
     /// Cancels heads-up notification via `NotificationManager`.
