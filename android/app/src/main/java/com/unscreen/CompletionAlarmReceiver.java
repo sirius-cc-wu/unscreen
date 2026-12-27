@@ -13,6 +13,7 @@ import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
@@ -22,6 +23,8 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
     public static final int NOTIFICATION_ID = 1001;
     public static final String ACTION_SESSION_COMPLETED = "com.unscreen.ACTION_SESSION_COMPLETED";
     public static final String ACTION_STOP_WAKEUP_ALARM = "com.unscreen.ACTION_STOP_WAKEUP_ALARM";
+    private static final int VIBRATION_NO_REPEAT = -1;
+    private static final long[] GENTLE_WAVEFORM = {0L, 350L, 150L, 350L, 150L, 500L};
 
     public static void ensureCompletionChannel(NotificationManager notificationManager) {
         if (notificationManager == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -54,31 +57,12 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
             return;
         }
 
-        boolean wakeUpAlarm = intent.getBooleanExtra("wake_up_alarm", false);
-        if (wakeUpAlarm) {
-            long sessionId = intent.getLongExtra(WakeupAlarmService.EXTRA_SESSION_ID, -1L);
-            if (sessionId == -1L
-                || sessionId == WakeupAlarmService.activeSessionId
-                || sessionId == WakeupAlarmService.lastStoppedSessionId) {
-                return;
-            }
-            Intent serviceIntent = new Intent(context, WakeupAlarmService.class);
-            serviceIntent.setAction(WakeupAlarmService.ACTION_START_WAKEUP_ALARM);
-            serviceIntent.putExtra(WakeupAlarmService.EXTRA_SESSION_ID, sessionId);
-            serviceIntent.putExtra(WakeupAlarmService.EXTRA_STARTED_AS_FOREGROUND, true);
-            ContextCompat.startForegroundService(context, serviceIntent);
+        if (intent.getBooleanExtra("wake_up_alarm", false)) {
+            startWakeupAlarmService(context, intent);
             return;
         }
 
-        PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-        if (powerManager != null) {
-            PowerManager.WakeLock wakeLock = powerManager.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "unscreen:completion_alarm_wakelock"
-            );
-            wakeLock.acquire(5000);
-        }
-
+        acquireGentleWakeLock(context);
         triggerVibration(context);
 
         if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
@@ -86,25 +70,56 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
         }
     }
 
+    private void startWakeupAlarmService(Context context, Intent intent) {
+        long sessionId = intent.getLongExtra(WakeupAlarmService.EXTRA_SESSION_ID, -1L);
+        if (sessionId == -1L
+            || sessionId == WakeupAlarmService.activeSessionId
+            || sessionId == WakeupAlarmService.lastStoppedSessionId) {
+            return;
+        }
+        Intent serviceIntent = new Intent(context, WakeupAlarmService.class);
+        serviceIntent.setAction(WakeupAlarmService.ACTION_START_WAKEUP_ALARM);
+        serviceIntent.putExtra(WakeupAlarmService.EXTRA_SESSION_ID, sessionId);
+        serviceIntent.putExtra(WakeupAlarmService.EXTRA_STARTED_AS_FOREGROUND, true);
+        ContextCompat.startForegroundService(context, serviceIntent);
+    }
+
+    private void acquireGentleWakeLock(Context context) {
+        PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (powerManager == null) {
+            return;
+        }
+        PowerManager.WakeLock wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "unscreen:completion_alarm_wakelock"
+        );
+        wakeLock.acquire(5000);
+    }
+
+    @SuppressWarnings("deprecation")
+    private Vibrator resolveVibrator(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+        }
+        VibratorManager vibratorManager =
+            (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+        Vibrator vibrator = vibratorManager != null ? vibratorManager.getDefaultVibrator() : null;
+        if (vibrator != null) {
+            return vibrator;
+        }
+        return (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+    }
+
+    @SuppressWarnings("deprecation")
     private void triggerVibration(Context context) {
         try {
-            Vibrator vibrator = null;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                VibratorManager vibratorManager =
-                    (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
-                if (vibratorManager != null) {
-                    vibrator = vibratorManager.getDefaultVibrator();
-                }
-            }
-            if (vibrator == null) {
-                vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
-            }
+            Vibrator vibrator = resolveVibrator(context);
             if (vibrator == null || !vibrator.hasVibrator()) {
                 return;
             }
 
-            long[] pattern = {0L, 350L, 150L, 350L, 150L, 500L};
-            VibrationEffect effect = VibrationEffect.createWaveform(pattern, -1);
+            VibrationEffect effect =
+                VibrationEffect.createWaveform(GENTLE_WAVEFORM, VIBRATION_NO_REPEAT);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 VibrationAttributes attrs = new VibrationAttributes.Builder()
                     .setUsage(VibrationAttributes.USAGE_ALARM)
@@ -118,6 +133,7 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
                 vibrator.vibrate(effect, attrs);
             }
         } catch (Exception e) {
+            Log.w("Unscreen", "Failed to trigger completion vibration", e);
         }
     }
 
@@ -150,6 +166,7 @@ public class CompletionAlarmReceiver extends BroadcastReceiver {
 
             notificationManager.notify(NOTIFICATION_ID, builder.build());
         } catch (Exception e) {
+            Log.w("Unscreen", "Failed to post completion notification", e);
         }
     }
 }

@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -407,20 +409,6 @@ fn test_aw4_oc_w1_full_screen_intent_permission_prompt_gating() {
     );
 }
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("parent of unscreen-app")
-        .parent()
-        .expect("parent of crates")
-        .to_path_buf()
-}
-
-fn read_repo_file(relative_path: &str) -> String {
-    let path = repo_root().join(relative_path);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
-}
-
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries =
         fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to read dir {}: {e}", dir.display()));
@@ -437,8 +425,9 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn test_aw7_gentle_completion_receiver_contract() {
-    let receiver =
-        read_repo_file("android/app/src/main/java/com/unscreen/CompletionAlarmReceiver.java");
+    let receiver = common::read_repo_file(
+        "android/app/src/main/java/com/unscreen/CompletionAlarmReceiver.java",
+    );
 
     assert!(receiver.contains("CHANNEL_ID = \"unscreen_completion_channel_v3\""));
     assert!(receiver.contains("public static void ensureCompletionChannel(NotificationManager"));
@@ -453,8 +442,11 @@ fn test_aw7_gentle_completion_receiver_contract() {
     assert!(!receiver.contains("playNotificationSound"));
     assert!(!receiver.contains("RingtoneManager"));
 
-    assert!(receiver.contains("{0L, 350L, 150L, 350L, 150L, 500L}"));
-    assert!(receiver.contains("VibrationEffect.createWaveform(pattern, -1)"));
+    assert!(receiver.contains("VIBRATION_NO_REPEAT = -1"));
+    assert!(receiver.contains("GENTLE_WAVEFORM = {0L, 350L, 150L, 350L, 150L, 500L}"));
+    assert!(
+        receiver.contains("VibrationEffect.createWaveform(GENTLE_WAVEFORM, VIBRATION_NO_REPEAT)")
+    );
     assert!(receiver.contains("USAGE_ALARM"));
     assert!(receiver.contains("VIBRATOR_MANAGER_SERVICE"));
     assert!(receiver.contains("VIBRATOR_SERVICE"));
@@ -473,7 +465,8 @@ fn test_aw7_gentle_completion_receiver_contract() {
 
 #[test]
 fn test_aw7_wakeup_service_delegates_completion_channel() {
-    let service = read_repo_file("android/app/src/main/kotlin/com/unscreen/WakeupAlarmService.kt");
+    let service =
+        common::read_repo_file("android/app/src/main/kotlin/com/unscreen/WakeupAlarmService.kt");
     let fn_start = service
         .find("private fun postSilentFallbackCompletionNotification()")
         .expect("postSilentFallbackCompletionNotification must exist");
@@ -486,7 +479,7 @@ fn test_aw7_wakeup_service_delegates_completion_channel() {
 
 #[test]
 fn test_aw7_android_rs_haptic_contract_and_no_audio_port_residuals() {
-    let android_rs = read_repo_file("crates/unscreen-app/src/platform/android.rs");
+    let android_rs = common::read_repo_file("crates/unscreen-app/src/platform/android.rs");
     assert!(!android_rs.contains("RingtoneManager"));
     assert!(!android_rs.contains("find_class(\"com/unscreen/"));
     assert!(android_rs.contains("android/os/Build$VERSION"));
@@ -507,7 +500,7 @@ fn test_aw7_android_rs_haptic_contract_and_no_audio_port_residuals() {
         concat!("sound", "_count"),
     ];
     let mut rs_files = Vec::new();
-    collect_rs_files(&repo_root().join("crates"), &mut rs_files);
+    collect_rs_files(&common::repo_root().join("crates"), &mut rs_files);
     assert!(!rs_files.is_empty());
 
     for file in rs_files {

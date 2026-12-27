@@ -26,6 +26,18 @@ const ALARM_REQUEST_CODE: i32 = 1001;
 /// Constant request code for `AlarmClockInfo` showIntent targeting `MainActivity`.
 const SHOW_ALARM_REQUEST_CODE: i32 = 1004;
 
+/// Android API level 31 (Android 12 / S).
+const ANDROID_API_S: i32 = 31;
+
+/// Android API level 33 (Android 13 / Tiramisu).
+const ANDROID_API_TIRAMISU: i32 = 33;
+
+/// Android API level 34 (Android 14 / Upside Down Cake).
+const ANDROID_API_UPSIDE_DOWN_CAKE: i32 = 34;
+
+/// Repeat index passed to `VibrationEffect.createWaveform` to play once without looping.
+const VIBRATION_NO_REPEAT: i32 = -1;
+
 /// Intent flags for launching an external app from ApplicationContext (`FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`).
 const LAUNCH_FLAGS: i32 = 0x10000000 | 0x00200000;
 
@@ -239,21 +251,31 @@ fn build_alarm_intent<'local>(
     )
 }
 
+/// Fetches an Android system service by name via `Context.getSystemService(String)`.
+fn get_system_service<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &JObject,
+    service_name: &str,
+) -> Result<JObject<'local>, AndroidJniError> {
+    let service_str = jcall(env, |e| e.new_string(service_name))?;
+    let service = jcall(env, |e| {
+        e.call_method(
+            context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[JValue::Object(&service_str.into())],
+        )
+    })?
+    .l()?;
+    Ok(service)
+}
+
 /// Resolves Android's `AlarmManager` system service, failing closed if null.
 fn get_alarm_manager<'local>(
     env: &mut jni::JNIEnv<'local>,
     context: &JObject,
 ) -> Result<JObject<'local>, AndroidJniError> {
-    let alarm_service_str = jcall(env, |e| e.new_string("alarm"))?;
-    let alarm_manager = jcall(env, |e| {
-        e.call_method(
-            context,
-            "getSystemService",
-            "(Ljava/lang/String;)Ljava/lang/Object;",
-            &[JValue::Object(&alarm_service_str.into())],
-        )
-    })?
-    .l()?;
+    let alarm_manager = get_system_service(env, context, "alarm")?;
 
     if alarm_manager.as_raw().is_null() {
         return Err(AndroidJniError::Init("AlarmManager service is null".into()));
@@ -317,50 +339,45 @@ fn read_sdk_int(env: &mut jni::JNIEnv) -> Result<i32, AndroidJniError> {
     Ok(sdk_int)
 }
 
+/// Resolves the default `Vibrator` from `VibratorManager` on API 31+.
+fn get_vibrator_from_manager<'local>(
+    env: &mut jni::JNIEnv<'local>,
+    context: &JObject,
+) -> Result<Option<JObject<'local>>, AndroidJniError> {
+    let vibrator_manager = get_system_service(env, context, "vibrator_manager")?;
+    if vibrator_manager.as_raw().is_null() {
+        return Ok(None);
+    }
+
+    let vibrator = jcall(env, |e| {
+        e.call_method(
+            &vibrator_manager,
+            "getDefaultVibrator",
+            "()Landroid/os/Vibrator;",
+            &[],
+        )
+    })?
+    .l()?;
+    if vibrator.as_raw().is_null() {
+        return Ok(None);
+    }
+
+    Ok(Some(vibrator))
+}
+
 /// Resolves the device `Vibrator` via `VibratorManager` on API 31+ with `VIBRATOR_SERVICE` fallback.
 fn get_vibrator<'local>(
     env: &mut jni::JNIEnv<'local>,
     context: &JObject,
     sdk_int: i32,
 ) -> Result<JObject<'local>, AndroidJniError> {
-    if sdk_int >= 31 {
-        let vm_service_str = jcall(env, |e| e.new_string("vibrator_manager"))?;
-        let vibrator_manager = jcall(env, |e| {
-            e.call_method(
-                context,
-                "getSystemService",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[JValue::Object(&vm_service_str.into())],
-            )
-        })?
-        .l()?;
-        if !vibrator_manager.as_raw().is_null() {
-            let vibrator = jcall(env, |e| {
-                e.call_method(
-                    &vibrator_manager,
-                    "getDefaultVibrator",
-                    "()Landroid/os/Vibrator;",
-                    &[],
-                )
-            })?
-            .l()?;
-            if !vibrator.as_raw().is_null() {
-                return Ok(vibrator);
-            }
+    if sdk_int >= ANDROID_API_S {
+        if let Some(vibrator) = get_vibrator_from_manager(env, context)? {
+            return Ok(vibrator);
         }
     }
 
-    let vibrator_service_str = jcall(env, |e| e.new_string("vibrator"))?;
-    let vibrator = jcall(env, |e| {
-        e.call_method(
-            context,
-            "getSystemService",
-            "(Ljava/lang/String;)Ljava/lang/Object;",
-            &[JValue::Object(&vibrator_service_str.into())],
-        )
-    })?
-    .l()?;
-    Ok(vibrator)
+    get_system_service(env, context, "vibrator")
 }
 
 /// Builds the non-looping 3-pulse `VibrationEffect` waveform.
@@ -378,53 +395,60 @@ fn create_gentle_vibration_effect<'local>(
             &effect_class,
             "createWaveform",
             "([JI)Landroid/os/VibrationEffect;",
-            &[JValue::Object(&pattern_obj), JValue::Int(-1)],
+            &[
+                JValue::Object(&pattern_obj),
+                JValue::Int(VIBRATION_NO_REPEAT),
+            ],
         )
     })?
     .l()?;
     Ok(effect)
 }
 
-/// Dispatches `effect` with `USAGE_ALARM` attributes via `VibrationAttributes` (API 33+) or `AudioAttributes` (API 30–32).
-fn vibrate_with_alarm_usage(
+/// Dispatches `effect` using `VibrationAttributes` (`USAGE_ALARM`) on API 33+.
+fn vibrate_with_vibration_attributes(
     env: &mut jni::JNIEnv,
     vibrator: &JObject,
     effect: &JObject,
-    sdk_int: i32,
 ) -> Result<(), AndroidJniError> {
-    if sdk_int >= 33 {
-        let attrs_class = jcall(env, |e| e.find_class("android/os/VibrationAttributes"))?;
-        let usage_alarm = jcall(env, |e| {
-            e.get_static_field(&attrs_class, "USAGE_ALARM", "I")
-        })?
-        .i()?;
-        let builder_class = jcall(env, |e| {
-            e.find_class("android/os/VibrationAttributes$Builder")
-        })?;
-        let builder = jcall(env, |e| e.new_object(&builder_class, "()V", &[]))?;
-        let _ = jcall(env, |e| {
-            e.call_method(
-                &builder,
-                "setUsage",
-                "(I)Landroid/os/VibrationAttributes$Builder;",
-                &[JValue::Int(usage_alarm)],
-            )
-        })?;
-        let attrs = jcall(env, |e| {
-            e.call_method(&builder, "build", "()Landroid/os/VibrationAttributes;", &[])
-        })?
-        .l()?;
-        let _ = jcall(env, |e| {
-            e.call_method(
-                vibrator,
-                "vibrate",
-                "(Landroid/os/VibrationEffect;Landroid/os/VibrationAttributes;)V",
-                &[JValue::Object(effect), JValue::Object(&attrs)],
-            )
-        })?;
-        return Ok(());
-    }
+    let attrs_class = jcall(env, |e| e.find_class("android/os/VibrationAttributes"))?;
+    let usage_alarm = jcall(env, |e| {
+        e.get_static_field(&attrs_class, "USAGE_ALARM", "I")
+    })?
+    .i()?;
+    let builder_class = jcall(env, |e| {
+        e.find_class("android/os/VibrationAttributes$Builder")
+    })?;
+    let builder = jcall(env, |e| e.new_object(&builder_class, "()V", &[]))?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            &builder,
+            "setUsage",
+            "(I)Landroid/os/VibrationAttributes$Builder;",
+            &[JValue::Int(usage_alarm)],
+        )
+    })?;
+    let attrs = jcall(env, |e| {
+        e.call_method(&builder, "build", "()Landroid/os/VibrationAttributes;", &[])
+    })?
+    .l()?;
+    let _ = jcall(env, |e| {
+        e.call_method(
+            vibrator,
+            "vibrate",
+            "(Landroid/os/VibrationEffect;Landroid/os/VibrationAttributes;)V",
+            &[JValue::Object(effect), JValue::Object(&attrs)],
+        )
+    })?;
+    Ok(())
+}
 
+/// Dispatches `effect` using `AudioAttributes` (`USAGE_ALARM`) on API 30–32.
+fn vibrate_with_audio_attributes(
+    env: &mut jni::JNIEnv,
+    vibrator: &JObject,
+    effect: &JObject,
+) -> Result<(), AndroidJniError> {
     let attrs_class = jcall(env, |e| e.find_class("android/media/AudioAttributes"))?;
     let usage_alarm = jcall(env, |e| {
         e.get_static_field(&attrs_class, "USAGE_ALARM", "I")
@@ -467,6 +491,20 @@ fn vibrate_with_alarm_usage(
         )
     })?;
     Ok(())
+}
+
+/// Dispatches `effect` with `USAGE_ALARM` attributes via `VibrationAttributes` (API 33+) or `AudioAttributes` (API 30–32).
+fn vibrate_with_alarm_usage(
+    env: &mut jni::JNIEnv,
+    vibrator: &JObject,
+    effect: &JObject,
+    sdk_int: i32,
+) -> Result<(), AndroidJniError> {
+    if sdk_int >= ANDROID_API_TIRAMISU {
+        return vibrate_with_vibration_attributes(env, vibrator, effect);
+    }
+
+    vibrate_with_audio_attributes(env, vibrator, effect)
 }
 
 /// Resolves the internal storage directory on Android (`Context.getFilesDir()`).
@@ -702,20 +740,11 @@ impl PlatformServices for AndroidPlatformServices {
     /// Best-effort check on Android 14+ (API 34+) to open full-screen intent settings if not yet granted.
     fn ensure_full_screen_intent_permission(&self) {
         let _ = with_env_and_context(|env, context| {
-            if read_sdk_int(env)? < 34 {
+            if read_sdk_int(env)? < ANDROID_API_UPSIDE_DOWN_CAKE {
                 return Ok(());
             }
 
-            let notification_service_str = jcall(env, |e| e.new_string("notification"))?;
-            let notification_manager = jcall(env, |e| {
-                e.call_method(
-                    context,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(&notification_service_str.into())],
-                )
-            })?
-            .l()?;
+            let notification_manager = get_system_service(env, context, "notification")?;
             if notification_manager.as_raw().is_null() {
                 return Ok(());
             }
@@ -828,16 +857,7 @@ impl PlatformServices for AndroidPlatformServices {
     /// Cancels heads-up notification via `NotificationManager`.
     fn cancel_notification(&self) -> Result<(), PlatformError> {
         with_env_and_context(|env, context| {
-            let notification_service_str = jcall(env, |e| e.new_string("notification"))?;
-            let notification_manager = jcall(env, |e| {
-                e.call_method(
-                    context,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(&notification_service_str.into())],
-                )
-            })?
-            .l()?;
+            let notification_manager = get_system_service(env, context, "notification")?;
 
             if !notification_manager.as_raw().is_null() {
                 // Cancel notification ID 1001 (matching CompletionAlarmReceiver.NOTIFICATION_ID)

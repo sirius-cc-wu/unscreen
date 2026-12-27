@@ -476,7 +476,8 @@ class WakeupAlarmService : Service() {
                 .build()
 
             notificationManager.notify(CompletionAlarmReceiver.NOTIFICATION_ID, notification)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("Unscreen", "Failed to post silent fallback completion notification", e)
         }
     }
 }
