@@ -19,7 +19,7 @@ tags: [contract, ddd, ssd, ubiquitous-language, unscreen]
 ### Ubiquitous Language Glossary
 | Domain Term | Canonical Meaning & Semantic Boundary |
 | :--- | :--- |
-| `DurationPreset` | Discrete focus duration choices: `TenMinutes` (600s), `TwentyMinutes` (1200s), `ThirtyMinutes` (1800s), `FortyFiveMinutes` (2700s), `SixtyMinutes` (3600s), `NinetyMinutes` (5400s), `OneHundredTwentyMinutes` (7200s). |
+| `DurationPreset` | Discrete focus duration choices: `TenMinutes` (600s), `TwentyMinutes` (1200s), `ThirtyMinutes` (1800s), `FortyFiveMinutes` (2700s), `SixtyMinutes` (3600s), `NinetyMinutes` (5400s), `OneHundredTwentyMinutes` (7200s), `SevenHours` (25200s). |
 | `FocusSession` | The Aggregate Root representing an individual session from inception through completion or abandonment. |
 | `SessionState` | Discrete lifecycle states: `Active`, `Completed`, `Abandoned`. (App `Idle` is the absence of an active session). |
 | `GentleFriction` | Mindful speed bump modal in the UI presentation layer intercepting exit/back gestures during an active session, requiring explicit confirmation before abandonment. |
@@ -30,7 +30,7 @@ tags: [contract, ddd, ssd, ubiquitous-language, unscreen]
 | `CivilDate` | Gregorian calendar triple `(year: i32, month: u32, day: u32)` with 1-based month and day. |
 | `CurrentEpochDay` | Caller-provided anchor `EpochDay` derived from active device wall-clock time and timezone offset via `epoch_secs_to_epoch_day`. |
 | `RelativeDateLabel` | Presentation bucket header formatted as `"Today"`, `"Yesterday"`, or ISO `"YYYY-MM-DD"`. |
-| `PlatformServices` | Port trait defining abstract hardware operations (exact alarms, haptics, audio chimes, and notifications). |
+| `PlatformServices` | Port trait defining abstract hardware operations (exact alarms, haptics, and notifications). |
 | `JsonStore` | Concrete atomic storage engine in `unscreen-core` providing atomic reads/writes to local disk. |
 | `SessionCoordinator` | Application runtime coordinator in `unscreen-app` wiring UI views, domain core, storage, and platform adapters. |
 
@@ -53,6 +53,7 @@ pub enum DurationPreset {
     SixtyMinutes,
     NinetyMinutes,
     OneHundredTwentyMinutes,
+    SevenHours,
 }
 
 impl DurationPreset {
@@ -65,8 +66,16 @@ impl DurationPreset {
             Self::SixtyMinutes => 3600,
             Self::NinetyMinutes => 5400,
             Self::OneHundredTwentyMinutes => 7200,
+            Self::SevenHours => 25200,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CompletionAlarmMode {
+    #[default]
+    Gentle,
+    WakeUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +93,18 @@ pub struct FocusSession {
     pub target_end_epoch_secs: u64,
     pub last_known_remaining_secs: u32,
     pub state: SessionState,
+    #[serde(default)]
+    pub wake_up_alarm: bool,
+}
+
+impl FocusSession {
+    pub fn alarm_mode(&self) -> CompletionAlarmMode {
+        if self.wake_up_alarm {
+            CompletionAlarmMode::WakeUp
+        } else {
+            CompletionAlarmMode::Gentle
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,8 +157,6 @@ pub enum PlatformError {
     Alarm(String),
     #[error("Haptic feedback failed: {0}")]
     Haptics(String),
-    #[error("Audio playback failed: {0}")]
-    Audio(String),
     #[error("Notification error: {0}")]
     Notification(String),
     #[error("Permission denied: {0}")]
@@ -155,10 +174,17 @@ pub enum CoordinatorError {
 }
 
 pub trait PlatformServices: Send + Sync {
-    fn schedule_completion_alarm(&self, session_id: SessionId, target_epoch_secs: u64) -> Result<(), PlatformError>;
+    fn schedule_completion_alarm(
+        &self,
+        session_id: SessionId,
+        target_epoch_secs: u64,
+        mode: CompletionAlarmMode,
+    ) -> Result<(), PlatformError>;
+    fn start_wakeup_alarm(&self, _session_id: SessionId) -> Result<(), PlatformError> { Ok(()) }
+    fn stop_wakeup_alarm(&self) -> Result<(), PlatformError> { Ok(()) }
+    fn ensure_full_screen_intent_permission(&self) {}
     fn cancel_completion_alarm(&self) -> Result<(), PlatformError>;
     fn trigger_haptic(&self) -> Result<(), PlatformError>;
-    fn play_completion_sound(&self) -> Result<(), PlatformError>;
     fn cancel_notification(&self) -> Result<(), PlatformError>;
     fn is_foreground(&self) -> bool { true }
     fn local_timezone_offset_secs(&self, _epoch_secs: u64) -> i32 { 0 }
@@ -232,11 +258,11 @@ sequenceDiagram
 
     alt Screen Off & Sleeping -> Alarm Fires
         Port->>AlarmReceiver: [OS Alarm Wakeup at target_end]
-        Note over AlarmReceiver: Checks IS_FOREGROUNDED flag. If foregrounded, suppresses chime/vibrate.
+        Note over AlarmReceiver: Checks IS_FOREGROUNDED flag. If foregrounded, suppresses vibration/notification.
         alt Phone Asleep / In Background
-            AlarmReceiver->>AlarmReceiver: Trigger haptics, chime & post notification via NotificationChannel
+            AlarmReceiver->>AlarmReceiver: Trigger finite USAGE_ALARM vibration & post silent notification (if enabled)
         else App Currently Foregrounded
-            Note over AlarmReceiver: Suppress sensory alert (foreground tick owns celebration)
+            Note over AlarmReceiver: Suppress sensory alert (foreground tick owns completion feedback)
         end
         Note over AlarmReceiver: Sensory alerts only. No file I/O in background.
     else User Unlocks / Launches App (Reconciliation)
@@ -349,7 +375,7 @@ sequenceDiagram
     - If `SessionTickResult::Completed(log)`:
       - Calls `self.platform.cancel_completion_alarm()`.
       - **Stale Resume Rule**:
-        - If `current_epoch_secs <= log.ended_at_epoch_secs + 2`: live foreground completion; dispatches `self.platform.trigger_haptic()` and `self.platform.play_completion_sound()` (errors logged as warnings).
+        - If `current_epoch_secs <= log.ended_at_epoch_secs + 2`: live foreground completion; dispatches `self.platform.trigger_haptic()` for baseline `Gentle` completion (errors logged as warnings; `WakeUp` routing is governed by `docs/architecture/wakeup-alarm.md` `OC-W3`).
         - Else: unfreezing tick $>2\text{s}$ after expiration; sensory alert is suppressed (handled by native alarm receiver while sleeping).
       - Appends `self.store.append_log(&log)` (idempotent).
       - Clears `self.store.clear_active()`.
@@ -376,7 +402,7 @@ sequenceDiagram
   - `self.active_session.is_none()`. If `self.active_session.is_some()`, returns `Err(CoordinatorError::AlreadyActive)`.
 * **Postconditions**:
   - Calls `FocusSession::start(preset, now_millis)`.
-  - Calls `self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs)?`.
+  - Calls `self.platform.schedule_completion_alarm(session.id, session.target_end_epoch_secs, CompletionAlarmMode::Gentle)?`.
   - Calls `self.store.save_active(&session)`. If persistence fails, automatically rolls back by calling `self.platform.cancel_completion_alarm()` and returns `Err(CoordinatorError::Storage(e))`.
   - Calls `self.platform.cancel_notification()`.
   - Sets `self.active_session = Some(session.clone())`.
@@ -399,7 +425,7 @@ sequenceDiagram
       - Sets `self.active_session = None`, `self.completed_session = Some(log.clone())`.
       - Returns `Ok(SessionRestoreResult::CompletedJustNow(log))`.
     - If `SessionRestoreResult::Resumed(active_session)`:
-      - Reschedules exact alarm via `self.platform.schedule_completion_alarm(active_session.id, active_session.target_end_epoch_secs)?` to ensure alarm registration is refreshed following device reboot or OS eviction.
+      - Reschedules exact alarm via `self.platform.schedule_completion_alarm(active_session.id, active_session.target_end_epoch_secs, active_session.alarm_mode())?` to ensure alarm registration is refreshed following device reboot or OS eviction.
       - Sets `self.active_session = Some(active_session.clone())`.
       - Returns `Ok(SessionRestoreResult::Resumed(active_session))`.
 

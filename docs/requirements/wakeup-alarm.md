@@ -17,9 +17,9 @@ Baseline Focus Requirements: [Unscreen Focus App Requirements](unscreen.md)
 
 ## Terms
 
-- **Wake-Up Alarm**: An optional per-session alert mode (`wake_up_alarm = true`) that upgrades countdown completion from a brief chime to continuous Alarm-channel ringing, repeating vibration, and lock-screen wake with a single `Stop` action until dismissed or auto-silenced.
+- **Wake-Up Alarm**: An optional per-session alert mode (`wake_up_alarm = true`) that upgrades countdown completion from a finite vibration-only cue to continuous Alarm-channel ringing, repeating vibration, and lock-screen wake with a single `Stop` action until dismissed or auto-silenced.
 - **Wake-Up Toggle**: The single tap-to-toggle text-only button near the countdown on `ActiveSessionView` displaying `Wake-Up: Off` or `Wake-Up: On`.
-- **Gentle Completion**: Unscreen's baseline completion cue (`wake_up_alarm = false`): a single brief notification chime/vibration and standard completion notification without continuous ringing or waking the lock screen.
+- **Gentle Completion**: Unscreen's baseline completion cue (`wake_up_alarm = false`): a distinct, finite, non-looping 3-pulse vibration delivered under Android's alarm vibration usage (bypassing Silent mode and standard Do Not Disturb, with zero audio chime), paired with a silent high-priority heads-up completion notification when backgrounded, without continuous ringing or waking the lock screen.
 - **Alarm Dismissal Surface**: The pure OLED-black (`#000000`), text-only screen shown over the lock screen (when the device is locked or screen-off) or via the ongoing alarm notification / foreground UI, exposing only session completion status and a single `Stop` button (no snooze).
 - **Active Session Snapshot**: The atomically persisted `active_session.json` state written via `JsonStore` so an active session's countdown target and `wake_up_alarm` flag survive process death and device resumption.
 
@@ -44,7 +44,7 @@ Baseline Focus Requirements: [Unscreen Focus App Requirements](unscreen.md)
   - When `wake_up_alarm = false`: triggers `Gentle Completion` only.
   - When `wake_up_alarm = true`: loops Android's default Alarm ringtone on the Alarm audio channel (audible even in Silent/Vibrate) with repeating vibration, wakes the screen over the lock screen to show the `Alarm Dismissal Surface`, and posts an ongoing high-priority alarm notification with a `Stop` action.
 - **Step 4 — Stop / Auto-Silence Alarm**: User taps `Stop` (on the lock-screen surface, notification action, or foreground UI) to immediately silence audio/vibration, clear the ongoing alarm notification, and release wake locks. If unacknowledged for 300 seconds (5 minutes), audio and vibration stop automatically while retaining a completion notification. Abandoning an active session cancels the scheduled OS alarm.
-- **Step 5 — Reconcile & Complete**: On launch or foreground resume after `target_end_epoch_secs`, `unscreen-core` reconciles once from `active_session.json` (appending one `Completed` record, clearing the snapshot, and showing `CompletionView` without replaying audio/alarms).
+- **Step 5 — Reconcile & Complete**: On launch or foreground resume after `target_end_epoch_secs`, the app reconciles once from the active session snapshot (appending one `Completed` record, clearing the snapshot, and showing `CompletionView` without replaying completion vibration or alarms).
 
 ---
 
@@ -70,11 +70,13 @@ Toggling `wake_up_alarm` on an active session must update the scheduled OS exact
 - Example 2 (Fail-closed rollback): Given `wake_up_alarm == false` and `JsonStore` snapshot persistence returns an I/O error during a toggle attempt, the coordinator rolls back the OS exact alarm to `wake_up_alarm == false`, returns an error, and keeps in-memory `active_session.wake_up_alarm == false`.
 - Example 3 (Legacy migration): Given an `active_session.json` file serialized without a `wake_up_alarm` field, deserializing it yields `FocusSession.wake_up_alarm == false`.
 
-### W4. Disabled State Preserves Gentle Completion Behavior
+### W4. Disabled State Delivers Vibration-Only Gentle Completion (No Chime)
 
-Reaching countdown zero with `wake_up_alarm = false` must keep Unscreen's existing `Gentle Completion` behavior (single brief notification chime, brief vibration, and standard completion notification when backgrounded) and must not start continuous Alarm-channel ringing, repeating vibration, or lock-screen wake.
+Reaching countdown zero with `wake_up_alarm = false` must trigger a distinct, finite, non-looping 3-pulse vibration (`350ms` vibrate, `150ms` pause, `350ms` vibrate, `150ms` pause, `500ms` vibrate) under alarm vibration usage so completion is reliably felt while another app is foregrounded, while the device is locked, in Silent mode, or under standard Do Not Disturb. It must not play any notification chime or completion audio in either background or foreground. When backgrounded and notifications are enabled, it must post a silent high-priority heads-up completion notification alongside the explicit vibration; when notifications are disabled, it must still trigger the explicit finite vibration without posting a notification. It must not start continuous Alarm-channel ringing, repeating vibration, or lock-screen wake.
 
-- Example: Given an active 10-minute session with `wake_up_alarm = false` and the device locked, when the countdown reaches `00:00`, the alarm receiver delivers only the gentle one-shot completion chime/vibration/notification and does not wake the screen over the lock screen or loop Alarm audio.
+- Example 1 (Background over another app / Silent or DND): Given an active 10-minute session with `wake_up_alarm = false` while the user reads another app (e.g., a browser) with the device in Silent mode or standard Do Not Disturb, when the countdown reaches `00:00`, the device delivers the finite 3-pulse alarm-usage vibration and posts a silent high-priority heads-up completion notification, plays zero audio chime, and does not wake the lock screen or loop Alarm audio.
+- Example 2 (Background with notifications disabled): Given an active 10-minute session with `wake_up_alarm = false` and notifications disabled, when the countdown reaches `00:00`, the device still delivers the finite 3-pulse alarm-usage vibration, plays zero audio chime, and posts no notification.
+- Example 3 (Foreground completion & stale resume): Given Unscreen is foregrounded on `ActiveSessionView` with `wake_up_alarm = false`, when the countdown reaches `00:00` (within 2 seconds of target end), the device delivers the finite 3-pulse alarm-usage vibration with zero audio chime and transitions to `CompletionView`; if resumed more than 2 seconds past target end, vibration is suppressed.
 
 ### W5. Continuous Alarm-Channel Wake-Up Over Lock Screen When Enabled
 
@@ -92,9 +94,9 @@ Activating `Stop` from the lock-screen `Alarm Dismissal Surface`, the alarm noti
 
 ### W7. Single-Source Storage Reconciliation & No Double Alerting
 
-Background wake-up alarm components (receiver/service) must remain sensory-only and must not read or write `active_session.json` or `session_history.json`. Reconciling a completed wake-up session upon launching or resuming Unscreen must append a single `Completed` record to `session_history.json`, clear `active_session.json`, render `CompletionView`, and must not replay gentle completion audio or restart the wake-up alarm. Reaching zero while Unscreen is foregrounded with `wake_up_alarm = true` must start continuous wake-up alerting without duplicate triggering from the background alarm receiver.
+Background wake-up alarm components (receiver/service) must remain sensory-only and must not read or write `active_session.json` or `session_history.json`. Reconciling a completed wake-up session upon launching or resuming Unscreen must append a single `Completed` record to `session_history.json`, clear `active_session.json`, render `CompletionView`, and must not replay completion vibration or restart the wake-up alarm. Reaching zero while Unscreen is foregrounded with `wake_up_alarm = true` must start continuous wake-up alerting without duplicate triggering from the background alarm receiver.
 
-- Example 1 (Background completion + resume): Given a 20-minute session with `wake_up_alarm = true` completes while the phone is locked, the wake-up alarm rings and the user taps `Stop`; when the user then opens Unscreen, `restore_on_launch` appends exactly one `Completed` record (`elapsed_secs = 1200`), clears `active_session.json`, shows `CompletionView`, and neither replays gentle chimes nor restarts the wake-up alarm.
+- Example 1 (Background completion + resume): Given a 20-minute session with `wake_up_alarm = true` completes while the phone is locked, the wake-up alarm rings and the user taps `Stop`; when the user then opens Unscreen, reopening the app appends exactly one `Completed` record (`elapsed_secs = 1200`), clears `active_session.json`, shows `CompletionView`, and neither replays completion vibration nor restarts the wake-up alarm.
 - Example 2 (Foreground completion): Given Unscreen is foregrounded on `ActiveSessionView` with `wake_up_alarm = true`, when the countdown reaches `00:00`, continuous wake-up alerting starts once with a `Stop` action and the background alarm receiver suppresses duplicate firing.
 
 ### W8. Air-Gapped Privacy & Scope Boundary Preservation
@@ -150,13 +152,28 @@ Feature: Per-Session Wake-Up Alarm
       When the user attempts to toggle Wake-Up On
       Then the toggle fails closed, the OS exact alarm rolls back to Off, and UI remains "Wake-Up: Off"
 
-  Rule: W4 — Disabled Wake-Up preserves gentle one-shot completion
-    Scenario: Session with Wake-Up Off completes gently while locked
+  Rule: W4 — Disabled Wake-Up delivers vibration-only gentle completion without chimes
+    Scenario: Session with Wake-Up Off vibrates over another app in Silent or DND mode with silent banner
       Given an active 10-minute session with "Wake-Up: Off"
-      And the device is locked
+      And the user is viewing another app with the device in Silent mode or standard Do Not Disturb
       When the countdown reaches 00:00
-      Then only the gentle one-shot completion chime, brief vibration, and notification trigger
-      And continuous Alarm-channel ringing and lock-screen wake do not occur
+      Then the device delivers the finite 3-pulse vibration (350ms, 150ms pause, 350ms, 150ms pause, 500ms) under alarm vibration usage
+      And a silent high-priority heads-up completion notification is posted when notifications are enabled
+      And zero notification chime, continuous Alarm-channel ringing, or lock-screen wake occurs
+
+    Scenario: Session with Wake-Up Off still vibrates when notifications are disabled
+      Given an active 10-minute session with "Wake-Up: Off"
+      And notifications are disabled
+      When the countdown reaches 00:00
+      Then the device delivers the finite 3-pulse vibration under alarm vibration usage
+      And zero notification chime is played and no notification is posted
+
+    Scenario: Foreground session with Wake-Up Off vibrates without chime and suppresses stale replay
+      Given Unscreen is foregrounded on ActiveSessionView with "Wake-Up: Off"
+      When the countdown reaches 00:00 within 2 seconds of target end
+      Then the device delivers the finite 3-pulse vibration under alarm vibration usage with zero chime
+      And ActiveSessionView transitions to CompletionView
+      And resuming more than 2 seconds past target end suppresses vibration
 
   Rule: W5 — Enabled Wake-Up rings continuously on Alarm channel and wakes the lock screen
     Scenario: Nap session with Wake-Up On rings audibly on Vibrate and shows lock-screen Stop UI
@@ -186,13 +203,13 @@ Feature: Per-Session Wake-Up Alarm
       Then the scheduled exact alarm is cancelled
       And no wake-up alarm fires when the original target time arrives
 
-  Rule: W7 — Single-source storage reconciliation prevents duplicate logs or audio replay
+  Rule: W7 — Single-source storage reconciliation prevents duplicate logs or alert replay
     Scenario: Opening Unscreen after stopping a background wake-up alarm reconciles cleanly
       Given a 20-minute Wake-Up On session ended while locked and the user tapped "Stop"
       When the user opens Unscreen
       Then exactly one Completed record with 1200 elapsed seconds is written to session_history.json
       And active_session.json is cleared
-      And CompletionView is shown without replaying completion audio or restarting the wake-up alarm
+      And CompletionView is shown without replaying completion vibration or restarting the wake-up alarm
 
   Rule: W8 — Air-gapped privacy and scope boundaries remain intact
     Scenario: No network permissions or out-of-scope alarm controls are introduced

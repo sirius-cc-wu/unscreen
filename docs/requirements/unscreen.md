@@ -31,7 +31,7 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
 - **Core Journeys**:
   - **Journey 1: Start Session**: The user opens Unscreen, taps a single preset chip (`10m`, `20m`, `30m`, `45m`, `60m`, `90m`, `120m`, `7h`), locks the phone, and sets it face down.
   - **Journey 2: Impulse Interruption (Gentle Friction)**: The user compulsively unlocks their phone midway through a session. Unscreen presents an uncluttered countdown screen. If the user presses the Back gesture/button or taps Quit, a calm prompt intervenes: *"Abandon focus session? (X min remaining)"*.
-  - **Journey 3: Session Completion During Sleep**: The timer completes while the phone is sleeping. An exact OS alarm wakes the device and triggers a gentle haptic vibration, audio chime, and notification. When the user picks up and unlocks the phone, Unscreen opens to the peaceful `CompletionView` celebrating the completed session.
+  - **Journey 3: Session Completion During Sleep**: The timer completes while the phone is sleeping or another app is foregrounded. An exact OS alarm wakes the device and triggers a distinct finite haptic vibration (bypassing Silent mode and standard Do Not Disturb, with zero audio chime) and a silent completion notification (or continuous wake-up alarm when opted in). When the user picks up and unlocks the phone, Unscreen opens to the peaceful `CompletionView` celebrating the completed session.
   - **Journey 4: Review History**: The user opens the history view to inspect completed and abandoned focus sessions grouped by day.
 
 ---
@@ -65,9 +65,9 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
   - **When** the app process is terminated or the phone reboots, and the user reopens the app before $T_{end}$
   - **Then** the app restores state from the active snapshot, resumes countdown toward $T_{end}$, and reschedules the exact alarm.
 * **Example 2.3 (Reopen after completion during sleep)**:
-  - **Given** an active session where $T_{\text{end}}$ was crossed while sleeping and the background alarm sounded
+  - **Given** an active session where $T_{\text{end}}$ was crossed while sleeping and the background completion alert fired
   - **When** the user unlocks the phone and launches/resumes Unscreen
-  - **Then** the app reconciles state: appends a `Completed` record to local history with `ended_at = target_end`, clears the active snapshot, and renders the `CompletionView` without repeating audio cues.
+  - **Then** the app reconciles state: appends a `Completed` record to local history with `ended_at = target_end`, clears the active snapshot, and renders the `CompletionView` without repeating completion vibration or wake-up alarm cues.
 
 ---
 
@@ -90,12 +90,12 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
 ---
 
 ### Rule 4: Session Completion Signaling & Dismissal
-* **Rule Description**: Reaching zero remaining seconds triggers sensory completion feedback (vibration pattern and subtle audio tone) via the native alarm receiver and marks the session as `Completed`.
+* **Rule Description**: Reaching zero remaining seconds under the baseline completion mode triggers a distinct, finite, non-looping haptic vibration under alarm vibration usage (so it is felt even when another app is foregrounded, in Silent mode, or under standard Do Not Disturb) and a silent high-priority heads-up completion notification when backgrounded, with zero audio chime. Continuous Alarm-channel ringing is only via the optional per-session Wake-Up Alarm specified in [wakeup-alarm.md](wakeup-alarm.md).
 * **Example 4.1 (Natural completion)**:
-  - **Given** an active session reaching remaining time $00:00$
+  - **Given** an active session reaching remaining time $00:00$ in baseline completion mode
   - **When** the completion threshold is crossed
-  - **Then** the native alarm receiver triggers a non-jarring haptic vibration pattern
-  - **And** emits a calm completion audio cue
+  - **Then** the device delivers a distinct finite non-looping 3-pulse haptic vibration under alarm vibration usage with zero audio chime
+  - **And** posts a silent high-priority heads-up completion notification when backgrounded and notifications are enabled
   - **And** displays the `CompletionView` with a single action: *"Return"*.
 * **Example 4.2 (Dismissal back to idle)**:
   - **Given** the app is displaying the `CompletionView`
@@ -130,7 +130,7 @@ tags: [requirements, bdd, example-mapping, android, rust, dioxus]
    - The app must use `AlarmManager.setExactAndAllowWhileIdle()` to guarantee wakeup while in Android Doze mode.
    - Requires `android.permission.USE_EXACT_ALARM`, `android.permission.SCHEDULE_EXACT_ALARM` (`maxSdkVersion="32"`), `android.permission.VIBRATE`, `android.permission.WAKE_LOCK`, and `android.permission.POST_NOTIFICATIONS`.
 2. **Sensory-Only Background Receiver**:
-   - The native Android `CompletionAlarmReceiver` handles sensory cues (chime, vibration, notification) without performing storage I/O.
+   - The background completion alert handler delivers sensory cues (finite vibration, silent completion notification, or wake-up alarm dispatch) without performing storage I/O.
    - Storage state reconciliation is single-sourced in `unscreen-core` upon app launch or foreground resume.
 3. **Predictive Back Interception**:
    - The UI layer intercepts the system back gesture while in an active session to display the Gentle Friction dialog.
