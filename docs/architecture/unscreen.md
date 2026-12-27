@@ -1,18 +1,20 @@
 ---
-type: "Contract"
+type: "Architecture"
 title: "System Behavior Contract: Unscreen Core"
 description: "Domain model, ubiquitous language, and system sequence operation contracts for Unscreen Focus App"
-status: "approved"
+status: "accepted"
 generated:
   by: "eg-think"
   at: "2026-11-05T23:12:45+08:00"
 verified:
   by: "eg-resolve"
   at: "2026-11-05T23:51:00+08:00"
-tags: [contract, ddd, ssd, ubiquitous-language, unscreen]
+tags: [architecture, contract, ddd, ssd, ubiquitous-language, unscreen]
 ---
 
 # System Behavior Contract: Unscreen Core
+
+> Consolidated into Layer 2b living architecture from former standalone `docs/contracts/unscreen.md`.
 
 ## 1. Domain Model & Ubiquitous Language (Evans DDD)
 

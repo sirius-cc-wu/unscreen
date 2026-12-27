@@ -17,7 +17,7 @@ verified: { by: "agent/goldfish-gate2", at: "2026-12-27T15:21:13Z" }
   - [`docs/requirements/wakeup-alarm.md`](../requirements/wakeup-alarm.md) (`W4`, `W7`)
   - [`docs/requirements/unscreen.md`](../requirements/unscreen.md) (`Rule 4`, `Example 2.3`)
   - [`docs/architecture/wakeup-alarm.md`](../architecture/wakeup-alarm.md) (`AW1`–`AW3`, `AW5`, `AW7`, `OC-W3`, Cross-Layer Wire Contract, `## Pending ADR Supersessions`)
-  - [`docs/contracts/unscreen.md`](../contracts/unscreen.md) (`PlatformServices`, `PlatformError`, `OC-5`, `OC-7`, `OC-8`)
+  - [`docs/architecture/unscreen.md`](../architecture/unscreen.md) (`PlatformServices`, `PlatformError`, `OC-5`, `OC-7`, `OC-8`)
 
 ## Rule-to-Test & Evidence Matrix
 
