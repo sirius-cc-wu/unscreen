@@ -1,18 +1,18 @@
 ---
 type: "Verification"
 title: "Gate 2 Qualification: Vibration-Only Gentle Completion (USAGE_ALARM)"
-description: "Stage 5 qualification verdict verifying commit 6b1ab18 satisfies W4, W7, Rule 4, Example 2.3, AW1-AW3, AW5, AW7, OC-W3, OC-5, and Pending ADR Supersessions with zero blocking defects."
+description: "Stage 5 qualification verdict verifying commits 6b1ab18 and d6549f0 satisfy W4, W7, Rule 4, Example 2.3, AW1-AW3, AW5, AW7, OC-W3, OC-5, and Pending ADR Supersessions with zero blocking defects."
 status: "verified"
 date: "2026-12-27"
 tags: [verification, gate2, wakeup-alarm, android, rust]
-generated: { by: "agent/thinker", at: "2026-12-27T22:45:00+08:00" }
-verified: { by: "agent/goldfish-gate2", at: "2026-12-27T22:43:14+08:00" }
+generated: { by: "agent/thinker", at: "2026-12-27T23:22:00+08:00" }
+verified: { by: "agent/goldfish-gate2", at: "2026-12-27T15:21:13Z" }
 ---
 
 # Gate 2 Qualification: Vibration-Only Gentle Completion (`USAGE_ALARM`)
 
 - **Verdict:** **`VERIFIED`** (0 blocking code defects, 0 blocking spec defects)
-- **Branch / Implementation Commit:** `feat/gentle-vibration-completion` (`6b1ab18667c69a44d44a8eba878d0f760550ee3a`, base `main` `047b616`)
+- **Branch / Implementation Commits:** `feat/gentle-vibration-completion` (`6b1ab18` + code-smell refactor `d6549f067848b64739e00aa6aa8aad295c49ca16`, base `main` `047b616`)
 - **Governing Specs:**
   - [`docs/requirements/wakeup-alarm.md`](../requirements/wakeup-alarm.md) (`W4`, `W7`)
   - [`docs/requirements/unscreen.md`](../requirements/unscreen.md) (`Rule 4`, `Example 2.3`)
@@ -32,18 +32,18 @@ verified: { by: "agent/goldfish-gate2", at: "2026-12-27T22:43:14+08:00" }
 | **HIL #2 Override (`Pending ADR Supersessions`)** | `docs/architecture/wakeup-alarm.md` (merged in PR #18 `047b616`) records supersession of `ADR-001` (`INV-04` chime) and `ADR-002` (Section 5 `v2` channel / `playNotificationSound` fallback); accepted ADR files remain untouched pending post-verification ADR. | Gate 2 both lanes | **PASS** |
 
 ## Two-Lane Gate 2 Summary
-- **Lane 1 (`code-review-and-quality`, `gemini-4-neon-high`, 195s):** Zero blocking code defects, zero orphaned callers, zero added function-body comments, pure production API preserved, `AndroidManifest.xml` unchanged (zero network permissions). Required attaching Builder/CI zero-warning receipts (listed below; Gradle APK compile verified via GitHub Actions `build-android`).
-- **Lane 2 (`spec-qualification`, `gemini-4-neon-high`, 246s):** **`VERIFIED`** across Pillars 1–4 and static Pillar 5 inspection (`85` tests, `0` ignored, framework-only JNI verified, live call chains confirmed for all new symbols).
+- **Initial Run (`6b1ab18`):** Lane 1 (`code-review-and-quality`, 195s) and Lane 2 (`spec-qualification`, 246s) returned **`VERIFIED`** with zero blocking defects (CI run `52124704038`: `Test & Lint` + `Build Android APK` green).
+- **Targeted Re-Review (`d6549f0`, `--diff e956975`):**
+  - **Lane 1 (`code-review-and-quality`, `gemini-4-neon-high`, 126s):** **0 code defects**; confirmed all extracted helpers/constants have live callers, zero raw `getSystemService` duplicates remain, zero function-body comments, and pure production API preserved.
+  - **Lane 2 (`spec-qualification`, `gemini-4-neon-high`, 174s):** **`VERIFIED`** across all 5 pillars (`W4`, `W7`, `AW1`–`AW5`, `AW7`, `OC-W3`, `OC-5`, `AW2` framework-only JNI, `Pending ADR Supersessions`, zero phantom symbols, zero `dead_code` warnings).
 
-## Builder Verification Receipts (Commit `6b1ab18`)
+## Builder Verification Receipts (Commit `d6549f0`)
 - `cargo fmt --check`: **exit 0**
 - `cargo test --workspace`: **85 passed, 0 failed** (`unscreen-app`: 57, `unscreen-core`: 28, doc-tests: 0 failed)
 - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`: **exit 0**
 - `RUSTFLAGS="-D warnings" cargo clippy --target aarch64-linux-android -p unscreen-app --no-default-features --features mobile -- -D warnings`: **exit 0**
-- Android Gradle APK build (`./gradlew assembleRelease` + `scripts/verify-apk.sh`): verified via GitHub Actions CI on the PR.
+- Android Gradle APK build (`./gradlew assembleRelease` + `scripts/verify-apk.sh`): verified via GitHub Actions CI on PR #19.
 
-## Non-Blocking Observations (Deferred)
-- `crates/unscreen-app/src/platform/android.rs` grew from `1,025` to `1,142` lines (new haptic logic already factored into 4 focused helpers); candidate for a future PB-9 split into `platform/android/{mod,jni,alarm,haptics,launcher}.rs`.
-- Optional `@SuppressWarnings("deprecation")` on `CompletionAlarmReceiver.triggerVibration` for API 30–32 fallback calls (matching `WakeupAlarmService.kt`).
-- Optional consolidation of duplicated `repo_root`/`read_repo_file` helpers across `wakeup_alarm_tests.rs`, `signing_config_tests.rs`, and `manifest_tests.rs`.
-- Optional `Log.w("Unscreen", ...)` in pre-existing empty `catch` blocks for device diagnostics.
+## Resolved & Deferred Observations
+- **Resolved in `d6549f0`:** Split `vibrate_with_alarm_usage` / `onReceive` / `get_vibrator`, extracted `get_system_service` and API/repeat symbolic constants, added `@SuppressWarnings("deprecation")` on `CompletionAlarmReceiver.resolveVibrator` / `triggerVibration`, added `Log.w("Unscreen", ...)` in receiver/service catch blocks, and consolidated `crates/unscreen-app/tests/common/mod.rs`.
+- **Deferred (Out of Scope):** `crates/unscreen-app/src/platform/android.rs` (`1,162` lines) remains a candidate for a future PB-9 Mode B split into `platform/android/{mod,jni,alarm,haptics,launcher}.rs`.
