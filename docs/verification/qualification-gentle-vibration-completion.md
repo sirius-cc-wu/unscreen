@@ -47,3 +47,13 @@ verified: { by: "agent/goldfish-gate2", at: "2026-12-27T15:21:13Z" }
 ## Resolved & Deferred Observations
 - **Resolved in `d6549f0`:** Split `vibrate_with_alarm_usage` / `onReceive` / `get_vibrator`, extracted `get_system_service` and API/repeat symbolic constants, added `@SuppressWarnings("deprecation")` on `CompletionAlarmReceiver.resolveVibrator` / `triggerVibration`, added `Log.w("Unscreen", ...)` in receiver/service catch blocks, and consolidated `crates/unscreen-app/tests/common/mod.rs`.
 - **Deferred (Out of Scope):** `crates/unscreen-app/src/platform/android.rs` (`1,162` lines) remains a candidate for a future PB-9 Mode B split into `platform/android/{mod,jni,alarm,haptics,launcher}.rs`.
+
+## Gate 3 Live Device Verification (`SH-M27`)
+- **Merged Commit / CI Artifact:** PR #19 merged to `main` (`561da21`); GitHub Actions CI run `52129980300` passed (`Test & Lint`: 1m22s, `Build Android APK`: 2m40s, release-signed).
+- **In-Place Install:** `adb -s SX4LHMB491800667 install -r app-release.apk` succeeded (`versionName=0.6.0`, `lastUpdateTime=2026-12-27 23:29:21`, zero data wipe).
+- **Automated Harness (`scripts/verify-device.sh`):**
+  - `doctor`: **OK** (screen unlocked).
+  - `prove-lifecycle`: **PASS** (pre-pause `09:55 -> 09:49`, pause/resume, post-resume `09:42 -> 09:36`, `All Apps` click worked, `Quit` → `Give Up` teardown back to `UNSCREEN`).
+  - **Gentle alarm schedule/teardown:** `RTC_WAKEUP #8` (`*walarm*:com.unscreen.ACTION_SESSION_COMPLETED`) registered on `10m` `Wake-Up: Off` and removed cleanly on abandon.
+  - **Logcat:** zero `com.unscreen` crashes/errors (PID `18127`).
+- **Live Completion Feel:** Operator (`human:sirius`) confirmed the live natural `10m` `Wake-Up: Off` completion feel on `SH-M27`.

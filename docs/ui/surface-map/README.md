@@ -20,5 +20,5 @@ scripts/verify-device.sh prove-lifecycle-burst 5
 | `all-apps` | [all-apps.md](all-apps.md) | `AllAppsView` active-session alphabetical app launcher and `← Back` navigation |
 | `manage-apps` | [manage-apps.md](manage-apps.md) | `ManageAppsView` asymmetric policy cycling (`Normal` → `Work` → `Occasional` → `Distracting`), 60s foreground `UnlockWaitDialog`, `"Unlocked (1 session)"` 1-tap re-lock, and `← Back` navigation |
 | `history` | [history.md](history.md) | `HistoryView` aggregated daily summaries, recent session activity, and `← Back` navigation |
-| `wakeup-alarm-and-completion` | [wakeup-alarm-and-completion.md](wakeup-alarm-and-completion.md) | Lock-screen `WakeupAlarmActivity` + `WakeupAlarmService` ring/stop and `CompletionView` (`Focus Complete`, `Return`) |
+| `wakeup-alarm-and-completion` | [wakeup-alarm-and-completion.md](wakeup-alarm-and-completion.md) | Lock-screen `WakeupAlarmActivity` + `WakeupAlarmService` ring/stop, baseline `Wake-Up: Off` 3-pulse `USAGE_ALARM` vibration + silent `v3` heads-up completion (`WAC-3`), and `CompletionView` (`Focus Complete`, `Return`) |
 | `android-lifecycle-resume` | [android-lifecycle-resume.md](android-lifecycle-resume.md) | `onPause` → `onResume` survival (single cycle & rapid burst) for timer ticks, WebView `onclick`, and DOM sync |
