@@ -1,27 +1,11 @@
 //! Host tests verifying persistent Android release signing configuration across
 //! Gradle, GitHub Actions CI, APK verification script, and `.gitignore`.
 
-use std::fs;
-use std::path::PathBuf;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("parent of unscreen-app")
-        .parent()
-        .expect("parent of crates")
-        .to_path_buf()
-}
-
-fn read_repo_file(relative_path: &str) -> String {
-    let path = repo_root().join(relative_path);
-    assert!(path.exists(), "Expected file to exist at {:?}", path);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("Failed to read {:?}: {e}", path))
-}
+mod common;
 
 #[test]
 fn test_build_gradle_persistent_release_signing_config() {
-    let gradle = read_repo_file("android/app/build.gradle");
+    let gradle = common::read_repo_file("android/app/build.gradle");
 
     for env_var in [
         "ANDROID_KEYSTORE_PATH",
@@ -73,7 +57,7 @@ fn test_build_gradle_persistent_release_signing_config() {
 
 #[test]
 fn test_ci_workflow_release_signing_and_cleanup() {
-    let workflow = read_repo_file(".github/workflows/ci.yml");
+    let workflow = common::read_repo_file(".github/workflows/ci.yml");
 
     let build_android_start = workflow
         .find("build-android:")
@@ -119,7 +103,7 @@ fn test_ci_workflow_release_signing_and_cleanup() {
 
 #[test]
 fn test_verify_apk_checks_release_signing_certificate() {
-    let script = read_repo_file("scripts/verify-apk.sh");
+    let script = common::read_repo_file("scripts/verify-apk.sh");
 
     assert!(
         script.contains("apksigner") && script.contains("verify --print-certs"),
@@ -137,7 +121,7 @@ fn test_verify_apk_checks_release_signing_certificate() {
 
 #[test]
 fn test_gitignore_excludes_keystore_files() {
-    let gitignore = read_repo_file(".gitignore");
+    let gitignore = common::read_repo_file(".gitignore");
     let patterns: Vec<&str> = gitignore.lines().map(str::trim).collect();
 
     for pattern in ["*.p12", "*.jks", "*.keystore"] {

@@ -1,3 +1,7 @@
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
 use unscreen_app::coordinator::{CoordinatorError, SessionCoordinator};
@@ -188,7 +192,6 @@ fn test_w4_w5_w7_oc_w3_completion_routing_fallback_and_reconcile() {
         assert!(matches!(res, Some(SessionTickResult::Completed(_))));
         assert!(fx.platform.wakeup_alarm_started.lock().unwrap().is_empty());
         assert_eq!(*fx.platform.haptic_count.lock().unwrap(), 1);
-        assert_eq!(*fx.platform.sound_count.lock().unwrap(), 1);
     }
 
     // 2. Wake-Up On -> start_wakeup_alarm once, zero gentle cues
@@ -205,7 +208,6 @@ fn test_w4_w5_w7_oc_w3_completion_routing_fallback_and_reconcile() {
             vec![2_000_000]
         );
         assert_eq!(*fx.platform.haptic_count.lock().unwrap(), 0);
-        assert_eq!(*fx.platform.sound_count.lock().unwrap(), 0);
         assert_eq!(*fx.platform.alarm_cancel_count.lock().unwrap(), 1);
     }
 
@@ -221,7 +223,6 @@ fn test_w4_w5_w7_oc_w3_completion_routing_fallback_and_reconcile() {
         assert!(matches!(res, Some(SessionTickResult::Completed(_))));
         assert!(fx.platform.wakeup_alarm_started.lock().unwrap().is_empty());
         assert_eq!(*fx.platform.haptic_count.lock().unwrap(), 1);
-        assert_eq!(*fx.platform.sound_count.lock().unwrap(), 1);
     }
 
     // 4. Stale resume (> 2s) and restore_on_launch(CompletedJustNow) suppress both wakeup and gentle cues
@@ -235,7 +236,6 @@ fn test_w4_w5_w7_oc_w3_completion_routing_fallback_and_reconcile() {
         assert!(matches!(res, Some(SessionTickResult::Completed(_))));
         assert!(fx.platform.wakeup_alarm_started.lock().unwrap().is_empty());
         assert_eq!(*fx.platform.haptic_count.lock().unwrap(), 0);
-        assert_eq!(*fx.platform.sound_count.lock().unwrap(), 0);
 
         // Background completion reconciled via restore_on_launch
         let mut fx2 = WakeUpTestFixture::new();
@@ -256,7 +256,6 @@ fn test_w4_w5_w7_oc_w3_completion_routing_fallback_and_reconcile() {
         }
         assert!(fx2.platform.wakeup_alarm_started.lock().unwrap().is_empty());
         assert_eq!(*fx2.platform.haptic_count.lock().unwrap(), 0);
-        assert_eq!(*fx2.platform.sound_count.lock().unwrap(), 0);
         assert_eq!(restarted.load_history().unwrap().len(), 1);
         assert!(fx2.store.load_active().unwrap().is_none());
     }
@@ -408,4 +407,110 @@ fn test_aw4_oc_w1_full_screen_intent_permission_prompt_gating() {
         *fx.platform.full_screen_intent_prompt_count.lock().unwrap(),
         1
     );
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to read dir {}: {e}", dir.display()));
+    for entry in entries {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn test_aw7_gentle_completion_receiver_contract() {
+    let receiver = common::read_repo_file(
+        "android/app/src/main/java/com/unscreen/CompletionAlarmReceiver.java",
+    );
+
+    assert!(receiver.contains("CHANNEL_ID = \"unscreen_completion_channel_v3\""));
+    assert!(receiver.contains("public static void ensureCompletionChannel(NotificationManager"));
+    assert!(receiver.contains("deleteNotificationChannel(\"unscreen_completion_channel\")"));
+    assert!(receiver.contains("deleteNotificationChannel(\"unscreen_completion_channel_v2\")"));
+    assert!(receiver.contains("channel.setSound(null, null)"));
+    assert!(receiver.contains("channel.enableVibration(false)"));
+    assert!(receiver.contains("NotificationManager.IMPORTANCE_HIGH"));
+    assert!(receiver.contains("NotificationCompat.Builder"));
+    assert!(receiver.contains("ensureCompletionChannel(notificationManager)"));
+    assert!(!receiver.contains(".setSilent(true)"));
+    assert!(!receiver.contains("playNotificationSound"));
+    assert!(!receiver.contains("RingtoneManager"));
+
+    assert!(receiver.contains("VIBRATION_NO_REPEAT = -1"));
+    assert!(receiver.contains("GENTLE_WAVEFORM = {0L, 350L, 150L, 350L, 150L, 500L}"));
+    assert!(
+        receiver.contains("VibrationEffect.createWaveform(GENTLE_WAVEFORM, VIBRATION_NO_REPEAT)")
+    );
+    assert!(receiver.contains("USAGE_ALARM"));
+    assert!(receiver.contains("VIBRATOR_MANAGER_SERVICE"));
+    assert!(receiver.contains("VIBRATOR_SERVICE"));
+    assert!(receiver.contains("hasVibrator()"));
+    assert!(receiver.contains("VibrationAttributes"));
+    assert!(receiver.contains("AudioAttributes"));
+
+    let vib_call_pos = receiver
+        .find("triggerVibration(context);")
+        .expect("onReceive must call triggerVibration(context)");
+    let notif_gate_pos = receiver
+        .find("areNotificationsEnabled()")
+        .expect("onReceive must gate notification posting on areNotificationsEnabled()");
+    assert!(vib_call_pos < notif_gate_pos);
+}
+
+#[test]
+fn test_aw7_wakeup_service_delegates_completion_channel() {
+    let service =
+        common::read_repo_file("android/app/src/main/kotlin/com/unscreen/WakeupAlarmService.kt");
+    let fn_start = service
+        .find("private fun postSilentFallbackCompletionNotification()")
+        .expect("postSilentFallbackCompletionNotification must exist");
+    let body = &service[fn_start..];
+
+    assert!(body.contains("CompletionAlarmReceiver.ensureCompletionChannel(notificationManager)"));
+    assert!(body.contains(".setSilent(true)"));
+    assert!(!body.contains("enableVibration(true)"));
+}
+
+#[test]
+fn test_aw7_android_rs_haptic_contract_and_no_audio_port_residuals() {
+    let android_rs = common::read_repo_file("crates/unscreen-app/src/platform/android.rs");
+    assert!(!android_rs.contains("RingtoneManager"));
+    assert!(!android_rs.contains("find_class(\"com/unscreen/"));
+    assert!(android_rs.contains("android/os/Build$VERSION"));
+    assert!(android_rs.contains("vibrator_manager"));
+    assert!(android_rs.contains("getDefaultVibrator"));
+    assert!(android_rs.contains("hasVibrator"));
+    assert!(android_rs.contains("android/os/VibrationEffect"));
+    assert!(android_rs.contains("createWaveform"));
+    assert!(android_rs.contains("[0, 350, 150, 350, 150, 500]"));
+    assert!(android_rs.contains("android/os/VibrationAttributes"));
+    assert!(android_rs.contains("android/media/AudioAttributes"));
+    assert!(android_rs.contains("USAGE_ALARM"));
+    assert!(android_rs.contains("CONTENT_TYPE_SONIFICATION"));
+
+    let forbidden = [
+        concat!("play_completion", "_sound"),
+        concat!("PlatformError", "::Audio"),
+        concat!("sound", "_count"),
+    ];
+    let mut rs_files = Vec::new();
+    collect_rs_files(&common::repo_root().join("crates"), &mut rs_files);
+    assert!(!rs_files.is_empty());
+
+    for file in rs_files {
+        let content = fs::read_to_string(&file).expect("read rs file");
+        for needle in forbidden {
+            assert!(
+                !content.contains(needle),
+                "unexpected residual `{needle}` in {}",
+                file.display()
+            );
+        }
+    }
 }

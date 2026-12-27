@@ -41,10 +41,6 @@ impl PlatformServices for DesktopPlatformServices {
         Ok(())
     }
 
-    fn play_completion_sound(&self) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
     fn cancel_notification(&self) -> Result<(), PlatformError> {
         Ok(())
     }

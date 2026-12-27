@@ -77,7 +77,6 @@ fn test_ac_2_2_start_tick_restore_complete_idempotent() {
 
     // Sensory cues fired because live tick was at 2200 <= 2200 + 2; notification remains untouched
     assert_eq!(*platform.haptic_count.lock().unwrap(), 1);
-    assert_eq!(*platform.sound_count.lock().unwrap(), 1);
     assert_eq!(*platform.alarm_cancel_count.lock().unwrap(), 1);
     assert_eq!(*platform.notification_cancel_count.lock().unwrap(), 1);
 
@@ -121,7 +120,6 @@ fn test_ac_2_3_stale_resume_sensory_suppression() {
         let res = coord.tick(701).expect("tick"); // 701 <= 700 + 2
         assert!(matches!(res, Some(SessionTickResult::Completed(_))));
         assert_eq!(*platform.haptic_count.lock().unwrap(), 1);
-        assert_eq!(*platform.sound_count.lock().unwrap(), 1);
     }
 
     // Case 2: Stale resume tick (> 2s past target end) suppresses sensory cues
@@ -134,7 +132,6 @@ fn test_ac_2_3_stale_resume_sensory_suppression() {
         assert!(matches!(res, Some(SessionTickResult::Completed(_))));
         // Counters should NOT have increased
         assert_eq!(*platform.haptic_count.lock().unwrap(), 1);
-        assert_eq!(*platform.sound_count.lock().unwrap(), 1);
     }
 }
 
@@ -221,7 +218,6 @@ fn test_background_tick_suspension_preserves_active_session() {
 
     // No live sensory cues fired in background
     assert_eq!(*platform.haptic_count.lock().unwrap(), 0);
-    assert_eq!(*platform.sound_count.lock().unwrap(), 0);
 
     // History is still empty
     assert!(coordinator.load_history().expect("history").is_empty());

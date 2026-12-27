@@ -5,29 +5,12 @@
 //! - AC-3.2: Manifest zero-network invariant (no INTERNET permission)
 //! - AC-3.3: Platform interface alarm scheduling & cancellation via MockPlatformServices
 
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
 use std::sync::Arc;
 use unscreen_app::coordinator::SessionCoordinator;
 use unscreen_app::platform::MockPlatformServices;
 use unscreen_core::{CompletionAlarmMode, DurationPreset, JsonStore, PlatformServices};
-
-fn get_manifest_content() -> String {
-    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("parent of unscreen-app")
-        .parent()
-        .expect("parent of crates")
-        .join("android/app/src/main/AndroidManifest.xml");
-
-    assert!(
-        manifest_path.exists(),
-        "AndroidManifest.xml does not exist at {:?}",
-        manifest_path
-    );
-
-    fs::read_to_string(&manifest_path).expect("failed to read AndroidManifest.xml")
-}
 
 fn extract_component_block<'a>(content: &'a str, tag: &str, name_attr: &str) -> &'a str {
     let name_needle = format!("android:name=\"{name_attr}\"");
@@ -55,7 +38,7 @@ fn extract_component_block<'a>(content: &'a str, tag: &str, name_attr: &str) -> 
 
 #[test]
 fn test_ac_3_1_manifest_permissions_and_components() {
-    let content = get_manifest_content();
+    let content = common::read_repo_file("android/app/src/main/AndroidManifest.xml");
 
     // 1. Mandatory Permissions (ADR-001 INV-04)
     assert!(
@@ -152,7 +135,7 @@ fn test_ac_3_1_manifest_permissions_and_components() {
 
 #[test]
 fn test_ac_3_2_manifest_zero_network_boundary() {
-    let content = get_manifest_content();
+    let content = common::read_repo_file("android/app/src/main/AndroidManifest.xml");
 
     // Invariant INV-03: Zero Network Boundary
     assert!(
@@ -212,9 +195,6 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
     assert!(mock_platform.trigger_haptic().is_ok());
     assert_eq!(*mock_platform.haptic_count.lock().unwrap(), 1);
 
-    assert!(mock_platform.play_completion_sound().is_ok());
-    assert_eq!(*mock_platform.sound_count.lock().unwrap(), 1);
-
     assert!(mock_platform.cancel_notification().is_ok());
     assert_eq!(*mock_platform.notification_cancel_count.lock().unwrap(), 1);
 
@@ -256,7 +236,7 @@ fn test_ac_3_3_platform_alarm_scheduling_and_cancellation() {
 
 #[test]
 fn test_s5_manifest_launcher_categories_and_queries() {
-    let content = get_manifest_content();
+    let content = common::read_repo_file("android/app/src/main/AndroidManifest.xml");
 
     // MainActivity launcher categories (ADR-004)
     let main_activity_block =
