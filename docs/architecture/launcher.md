@@ -1,18 +1,24 @@
 ---
 type: "Architecture"
 title: "Unscreen Minimalist Launcher Architecture"
-description: "Living subsystem architecture, Larman logical/process/data views, native architecture rules (A1-A6), and coordinator operation contracts (OC-L1..OC-L4, OC-L6..OC-L12) for the session-gated text-only Android Home launcher with 60s foreground unlock wait and 1-session auto-relock."
+description: "Living subsystem architecture, Larman logical/process/data views, native architecture rules (A1-A6), and coordinator operation contracts (OC-L1..OC-L4, OC-L6..OC-L12) for the session-gated text-only Android Home launcher with ActiveOverlay Policy Picker, staged 30s/60s foreground unlock wait, and 1-session auto-relock."
 status: "accepted"
-date: "2026-12-22"
+date: "2026-12-29"
 tags: [architecture, rust, dioxus, android, launcher, hexagonal]
-generated: { by: "agent/thinker", at: "2026-12-22T04:00:00+08:00" }
-verified: { by: "human:sirius", at: "2026-12-22T04:11:00+08:00" }
+generated: { by: "agent/thinker", at: "2026-12-29T23:15:00+08:00" }
+verified: { by: "human:sirius", at: "2026-12-29T23:37:00+08:00" }
 ---
 
 # Unscreen Minimalist Launcher Architecture
 
 Requirements: [Launcher Requirements](../requirements/launcher.md)  
 Conformance Record: [Launcher Conformance Record](../verification/conformance-launcher.md)
+
+## Pending ADR Supersessions
+
+- **`ADR-008` (D1, D2, I1):** Staged `30s`/`60s` foreground `UnlockWait` replaces the uniform `60s` gate (`UnlockResolution::TemporaryOneSession` unlocks after `30s` elapsed / `<= 30s` remaining; `UnlockResolution::PermanentNormal` still requires `60s` elapsed / `0s` remaining), and `PolicyPickerDialog` backed by `ActiveOverlay` replaces linear `next_app_policy()` cycling for non-`Distracting` apps.
+- **`ADR-006` (D2):** Direct selection via `PolicyPickerDialog` supersedes the deterministic `Normal -> Work -> Occasional -> Distracting` tap ring in `ManageAppsView` (preserving the 4-tier `AppPolicy` enum and `#[serde(alias = "Pinned")]` migration).
+- **Superseding ADR:** Author `docs/decisions/adr-010-staged-unlock-wait-and-policy-picker.md` superseding `ADR-008` (and referencing `ADR-006` D2, which `ADR-008` previously amended) via pure supersession once the implementation is verified.
 
 ---
 
@@ -25,7 +31,8 @@ Conformance Record: [Launcher Conformance Record](../verification/conformance-la
 | **Resident Launcher Lifecycle** | Pressing Android Home or Back must never destroy `WryActivity` or freeze the WebView event loop (`L7`). | `MainActivity.kt` stays resident (`singleTask`), routes `onNewIntent`/`onBackPressed`/`onPause`/`onResume` through JNI, and forwards `WebView.onPause`/`onResume`. |
 | **Host Testability & Pure Core** | Domain sorting, policy persistence, and coordinator state machines must run deterministically in host unit tests without Android or Dioxus runtime. | `unscreen-core` depends only on `serde`, `serde_json`, and `thiserror`; `PlatformServices` abstracts hardware/JNI operations behind synchronous trait methods with `MockPlatformServices` and `DesktopPlatformServices`. |
 | **Atomic Local Policy Persistence** | Policy changes (`Work`, `Occasional`, `Distracting`) must survive crashes and migrate legacy `"Pinned"` configs (`L4`, `L8`). | `JsonStore` writes `launcher_config.json` via temporary file, `sync_all()`, and atomic `rename()`; `AppPolicy::Work` accepts `#[serde(alias = "Pinned")]`. |
-| **Asymmetric Distracting Unlock & Auto-Relock** | Leaving `Distracting` requires a 60s foreground-only wait with normal screen timeout; 1-session unlocks persist while idle and auto-relock fail-closed on session termination (`L4`, `L6`, `L7`, `L8`, `L10`, `L12`, `L13`). | Pure core `UnlockWait` value object reuses `math::calculate_remaining_secs` (zero `FLAG_KEEP_SCREEN_ON` JNI flags); `LauncherConfig::temporary_unlocks` defaults empty and prunes orphans on load; `SessionCoordinator` blocks direct `Distracting` exit and persists cleared unlocks before termination side effects. |
+| **Direct Non-Distracting Policy Picker & Single Overlay** | Non-`Distracting` edits such as `Occasional -> Work` must not cycle through `Distracting`, and modals must be mutually exclusive (`L4`, `L7`, `L10`). | Delete `next_app_policy()` from `ManageAppsView`. Replace separate `friction_dialog_open: bool` and `active_unlock_wait: Option<UnlockWait>` fields with a single `active_overlay: Option<ActiveOverlay>` enum (`FrictionDialog`, `UnlockWait(UnlockWait)`, `PolicyPicker(InstalledApp)`), making overlapping modals unrepresentable at compile time. |
+| **Staged Distracting Unlock & Auto-Relock** | Temporary 1-session unlock requires `30s` foreground wait while permanent `Normal` requires `60s`, preserving normal screen timeout; 1-session unlocks persist while idle and auto-relock fail-closed on session termination (`L4`, `L6`, `L7`, `L8`, `L10`, `L12`, `L13`). | Pure core `UnlockWait` + `UnlockResolution` (`TEMPORARY_UNLOCK_WAIT_SECS = 30`, `UNLOCK_WAIT_SECS = 60`) reuse `math::calculate_remaining_secs` (zero `FLAG_KEEP_SCREEN_ON` JNI flags); `LauncherConfig::temporary_unlocks` defaults empty and prunes orphans on load; `SessionCoordinator` blocks direct `Distracting` exit and persists cleared unlocks before termination side effects. |
 
 ---
 
@@ -45,28 +52,30 @@ flowchart LR
 ```
 
 - **Allowed Dependency Direction:** `android/` and `crates/unscreen-app` depend downward on `crates/unscreen-core`. `crates/unscreen-core` has zero upward or sibling dependencies on `unscreen-app`, Dioxus, Tokio, or Android JNI.
-- **Canonical Domain Authority:** `unscreen-core` owns `InstalledApp`, `AppPolicy`, `LauncherConfig` (including `temporary_unlocks` and `normalize()`), `UNLOCK_WAIT_SECS`, `UnlockResolution`, `UnlockWait`, `sort_installed_apps`, `JsonStore`, `LauncherNavEvent`, and `PlatformServices`. Adapters translate OS data without duplicating filtering, sorting, or policy rules.
-- **Subsystem Coordinator Authority:** `SessionCoordinator` (`crates/unscreen-app/src/coordinator.rs`) owns `ViewRoute`, `installed_apps`, `launcher_config`, `friction_dialog_open`, `occasional_drawer_open`, and `active_unlock_wait: Option<UnlockWait>`, enforcing `UnlockWaitRequired`, `UnlockWaitNotAllowed`, and `UnlockWaitNotReady`. `UnlockWaitDialog` (`crates/unscreen-app/src/components/unlock_wait_dialog.rs`) and `ManageAppsView` remain purely presentational.
+- **Canonical Domain Authority:** `unscreen-core` owns `InstalledApp`, `AppPolicy`, `LauncherConfig` (including `temporary_unlocks` and `normalize()`), `UNLOCK_WAIT_SECS`, `TEMPORARY_UNLOCK_WAIT_SECS`, `UnlockResolution` (with staged readiness helpers), `UnlockWait`, `sort_installed_apps`, `JsonStore`, `LauncherNavEvent`, and `PlatformServices`. Adapters translate OS data without duplicating filtering, sorting, or policy rules.
+- **Subsystem Coordinator Authority:** `SessionCoordinator` (`crates/unscreen-app/src/coordinator.rs`) owns `ViewRoute`, `installed_apps`, `launcher_config`, `occasional_drawer_open`, and `active_overlay: Option<ActiveOverlay>`, enforcing `UnlockWaitRequired`, `UnlockWaitNotAllowed`, `UnlockWaitNotReady`, and `PolicyPickerNotAllowed`. `PolicyPickerDialog` (`crates/unscreen-app/src/components/policy_picker_dialog.rs`), `UnlockWaitDialog` (`crates/unscreen-app/src/components/unlock_wait_dialog.rs`), and `ManageAppsView` (`crates/unscreen-app/src/views/manage_apps_view.rs`) remain purely presentational (`next_app_policy()` is deleted).
 
 ### Abstraction-to-Evidence Mapping
 
 | Abstraction | Governing Requirement / Standard | Existing Types (code citation) | Decision | Brief Reason |
 | :--- | :--- | :--- | :--- | :--- |
-| `LauncherConfig` | `L4`, `L8`, `L13` ([launcher.md](../requirements/launcher.md), verified) | `crates/unscreen-core/src/models.rs:245` (`LauncherConfig`) | `extend` | Add backward-compatible `temporary_unlocks: BTreeSet<String>` and `normalize()` without altering existing `policies` JSON shape. |
-| `UnlockWait` & `UnlockResolution` | `L12` ([launcher.md](../requirements/launcher.md), verified); monotonic clamping (`crates/unscreen-core/src/math.rs:13`, verified) | `none found` (checked `crates/unscreen-core/src/models.rs` and `crates/unscreen-app/src/coordinator.rs`) | `introduce` | Pure synchronous countdown value object reusing `math::calculate_remaining_secs` for deterministic host unit tests. |
-| `SessionCoordinator` | `L4`, `L6`, `L7`, `L9`, `L10`, `L12`, `L13` ([launcher.md](../requirements/launcher.md), verified) | `crates/unscreen-app/src/coordinator.rs:59` (`SessionCoordinator`) | `extend` | Centralize `Distracting`-exit guard, `UnlockWait` lifecycle/cancellation, and fail-closed auto-relock ordering at one boundary. |
-| `UnlockWaitDialog` | `L2`, `L12` ([launcher.md](../requirements/launcher.md), verified) | `none found` (checked `crates/unscreen-app/src/components/`; mirrors `FrictionDialog` at `crates/unscreen-app/src/components/friction_dialog.rs:7`) | `introduce` | Pure presentational OLED modal matching `FrictionDialog` styling with zero JNI or `FLAG_KEEP_SCREEN_ON` coupling. |
+| `LauncherConfig` | `L4`, `L8`, `L13` ([launcher.md](../requirements/launcher.md), verified) | `crates/unscreen-core/src/models.rs:298` (`LauncherConfig`) | `reuse` | Already stores sparse `temporary_unlocks: BTreeSet<String>` and enforces `normalize()` invariant without schema changes. |
+| `UnlockWait`, `UnlockResolution`, `TEMPORARY_UNLOCK_WAIT_SECS` | `L12` ([launcher.md](../requirements/launcher.md), verified); monotonic clamping (`crates/unscreen-core/src/math.rs:13`, verified) | `crates/unscreen-core/src/models.rs:244-294` (`UNLOCK_WAIT_SECS`, `UnlockResolution`, `UnlockWait`) | `extend` | Add `TEMPORARY_UNLOCK_WAIT_SECS = 30`, `UnlockResolution::{required_wait_secs, ready_at_remaining_secs, is_ready_at_remaining}`, and `UnlockWait::is_ready_for(resolution)` (removing ambiguous `is_ready()`). |
+| `ActiveOverlay` | `L4`, `L7`, `L10`, `L12` ([launcher.md](../requirements/launcher.md), verified) | `crates/unscreen-app/src/coordinator.rs:73-75` (`friction_dialog_open`, `active_unlock_wait`) | `introduce` | Collapse separate modal fields into one mutually exclusive enum (`FrictionDialog`, `UnlockWait(UnlockWait)`, `PolicyPicker(InstalledApp)`) to prevent overlapping overlays at compile time and simplify `on_back_pressed` / `should_apply_nav_event`. |
+| `SessionCoordinator` | `L4`, `L6`, `L7`, `L9`, `L10`, `L12`, `L13` ([launcher.md](../requirements/launcher.md), verified) | `crates/unscreen-app/src/coordinator.rs:65` (`SessionCoordinator`) | `extend` | Centralize `ActiveOverlay` transitions, `open_policy_picker` / `dismiss_policy_picker` / `select_policy_from_picker`, staged `confirm_unlock_wait`, and fail-closed auto-relock. |
+| `PolicyPickerDialog` | `L2`, `L4` ([launcher.md](../requirements/launcher.md), verified) | `none found` (mirrors `FrictionDialog` at `crates/unscreen-app/src/components/friction_dialog.rs:7`) | `introduce` | Pure presentational OLED modal for selecting `Work`, `Occasional`, `Normal`, `Distracting`, or `Cancel` directly, replacing `ManageAppsView::next_app_policy()`. |
+| `UnlockWaitDialog` | `L2`, `L12` ([launcher.md](../requirements/launcher.md), verified) | `crates/unscreen-app/src/components/unlock_wait_dialog.rs:7` (`UnlockWaitDialog`) | `extend` | Keep existing `remaining_secs: u32` prop unchanged; derive `one_session_locked` and `permanent_locked` via `UnlockResolution::is_ready_at_remaining(remaining_secs)` and update staged guidance text. |
 
 ---
 
 ## 3. Process & Lifecycle View
 
 - **Single Resident Launcher Activity:** `com.unscreen.MainActivity` extends `WryActivity` with `android:launchMode="singleTask"` and `CATEGORY_HOME` + `CATEGORY_DEFAULT` intent filters. Pressing Android Home invokes `onNewIntent()`, updating the intent and calling `nativeOnHomePressed()` without recreating the Activity or WebView. `processCreated` in `onCreate()` remains solely as a defensive restart fallback if Android destroys and recreates `MainActivity` inside a live process.
-- **In-App Back Interception:** `MainActivity.onBackPressed()` does not call `moveTaskToBack(true)`; it forwards directly to `nativeOnBackPressed()` so `SessionCoordinator::on_back_pressed()` pops dialogs, completion views, sub-routes, or the `Occasional` drawer while treating root `Home` as a no-op.
+- **In-App Back Interception:** `MainActivity.onBackPressed()` does not call `moveTaskToBack(true)`; it forwards directly to `nativeOnBackPressed()` so `SessionCoordinator::on_back_pressed()` pops `active_overlay`, completion views, sub-routes, or the `Occasional` drawer while treating root `Home` as a no-op.
 - **Synchronized Foreground & Event Queue:** `Java_com_unscreen_MainActivity_nativeSetForeground` and `push_nav_event` synchronize `IS_FOREGROUND` with `NAV_EVENTS` under `NAV_EVENTS.lock()`, recovering poisoned mutexes via `.unwrap_or_else(|e| e.into_inner())`, capping `VecDeque<LauncherNavEvent>` at 64 entries (dropping oldest on `push_back` overflow; `requeue_nav_event` drops the incoming stale front `event` as a no-op if `NAV_EVENTS.len() >= 64` so newer lifecycle edges at the back are preserved), releasing the mutex guard before signaling `tokio::sync::Notify` (`nav_notify()`), and waking `nav_notify()` only while `IS_FOREGROUND` is `true`. `nativeSetForeground` enqueues `Resume` or `Pause` only when `prev != is_fg`.
 - **Per-Entry JNI Fault Isolation:** `AndroidPlatformServices::list_installed_apps` queries `PackageManager.queryIntentActivities` (`ACTION_MAIN` + `CATEGORY_LAUNCHER`), wraps each `ResolveInfo` entry in `local_env.with_local_frame(16, ...)`, skips malformed or null entries individually, converts `CharSequence.toString()` (falling back to `package_name` when null or empty), and passes the unsorted vector to `unscreen-core::sort_installed_apps`.
 - **Foreground Wakeup Loop (`App()`):** A background `use_future` task sleeps 500ms or awaits `nav_notify().notified()` while foregrounded, then calls `reconcile_nav_wakeup(&mut coordinator, now_secs)`, driving both active-session ticks and idle `UnlockWait` countdown ticks (mutating state only when remaining seconds change).
-- **Defense-in-Depth Foreground-Only `UnlockWait` Cancellation:** During `drain_nav_events` (before `tick(now_secs)` runs), both `LauncherNavEvent::Pause` and `LauncherNavEvent::Resume` clear `active_unlock_wait = None` when one is active, ensuring an `UnlockWait` cannot survive a background roundtrip even under a 64-entry `NAV_EVENTS` overflow. `MainActivity.kt` must not set `FLAG_KEEP_SCREEN_ON` for `UnlockWait`, preserving normal Android screen timeout.
+- **Defense-in-Depth Foreground-Only `ManageApps` Overlay Cancellation:** During `drain_nav_events` (before `tick(now_secs)` runs), both `LauncherNavEvent::Pause` and `LauncherNavEvent::Resume` clear `ActiveOverlay::UnlockWait(_)` and `ActiveOverlay::PolicyPicker(_)` (preserving `ActiveOverlay::FrictionDialog`), ensuring neither `UnlockWait` nor `PolicyPicker` survives a background roundtrip even under a 64-entry `NAV_EVENTS` overflow. `MainActivity.kt` must not set `FLAG_KEEP_SCREEN_ON` for `UnlockWait`, preserving normal Android screen timeout.
 
 ---
 
@@ -106,15 +115,15 @@ Platform adapters (`AndroidPlatformServices`, `DesktopPlatformServices`) must no
 
 ### A5. Post-Tick Wakeup Ordering
 
-`reconcile_nav_wakeup` must drain queued `LauncherNavEvent` items (`Pause`, `Resume`, `Home`, `Back` — cancelling any active `UnlockWait`) while foregrounded, execute at most one coalesced `tick(now_secs)` (when `is_foreground() && should_tick(now_secs)`), and only then call `refresh_installed_apps_if_changed` when one or more `LauncherNavEvent::Resume` events were drained.
+`reconcile_nav_wakeup` must drain queued `LauncherNavEvent` items (`Pause`, `Resume`, `Home`, `Back` — clearing `UnlockWait` / `PolicyPicker` per `OC-L8`/`OC-L9`) while foregrounded, execute at most one coalesced `tick(now_secs)` (when `is_foreground() && should_tick(now_secs)`), and only then call `refresh_installed_apps_if_changed` when one or more `LauncherNavEvent::Resume` events were drained.
 
 - Example: Given an expired active session and two queued `LauncherNavEvent::Resume` events, `reconcile_nav_wakeup` drains both events, transitions to `completed_session().is_some()` via `tick(now_secs)` before invoking `list_installed_apps()` once.
 
-### A6. Pure Core Unlock Wait, Guarded Distracting Exit & Fail-Closed Auto-Relock
+### A6. Pure Core Staged Unlock Wait, `ActiveOverlay` Mutual Exclusion & Fail-Closed Auto-Relock
 
-`UnlockWait` countdown logic must live in `unscreen-core` reusing `math::calculate_remaining_secs`, and `MainActivity.kt` must not set `FLAG_KEEP_SCREEN_ON` for `UnlockWait`. `JsonStore::load_launcher_config` must call `LauncherConfig::normalize()` to prune orphaned `temporary_unlocks` whose policy is not `Distracting`. `SessionCoordinator::set_app_policy` must reject any transition away from `AppPolicy::Distracting` with `Err(CoordinatorError::UnlockWaitRequired)` so `UnlockWait` cannot be bypassed outside `confirm_unlock_wait`. On session termination (`tick` completion, `restore_on_launch` `CompletedJustNow`, and `abandon`), when `launcher_config.has_temporary_unlocks()` is `true`, `SessionCoordinator` must atomically persist cleared `temporary_unlocks` **before** mutating `active_session`, cancelling completion/wake-up alarms, firing completion sensory cues, appending `SessionLog` to history, or clearing `active_session.json`; when `false`, it must skip writing `launcher_config.json`.
+`UnlockWait` countdown and staged readiness logic (`TEMPORARY_UNLOCK_WAIT_SECS = 30`, `UNLOCK_WAIT_SECS = 60`, `UnlockResolution::is_ready_at_remaining`, `UnlockWait::is_ready_for`) must live in `unscreen-core` reusing `math::calculate_remaining_secs`, and `MainActivity.kt` must not set `FLAG_KEEP_SCREEN_ON` for `UnlockWait`. `SessionCoordinator` must represent `FrictionDialog`, `UnlockWait`, and `PolicyPicker` via a single `active_overlay: Option<ActiveOverlay>` field so overlapping modals are unrepresentable. `JsonStore::load_launcher_config` must call `LauncherConfig::normalize()` to prune orphaned `temporary_unlocks` whose policy is not `Distracting`. `SessionCoordinator::set_app_policy` must reject any transition away from `AppPolicy::Distracting` with `Err(CoordinatorError::UnlockWaitRequired)` so `UnlockWait` cannot be bypassed outside `confirm_unlock_wait`. On session termination (`tick` completion, `restore_on_launch` `CompletedJustNow`, and `abandon`), when `launcher_config.has_temporary_unlocks()` is `true`, `SessionCoordinator` must atomically persist cleared `temporary_unlocks` **before** mutating `active_session`, cancelling completion/wake-up alarms, firing completion sensory cues, appending `SessionLog` to history, or clearing `active_session.json`; when `false`, it must skip writing `launcher_config.json`.
 
-- Example: Calling `set_app_policy("com.example.youtube", AppPolicy::Normal)` while `"YouTube"` is `Distracting` returns `Err(CoordinatorError::UnlockWaitRequired)` without touching `launcher_config.json`; if saving cleared `temporary_unlocks` fails during session completion or abandonment, the coordinator returns `Err(CoordinatorError::Storage(_))` and leaves `active_session`, `active_session.json`, `session_history.json`, alarm state, and `temporary_unlocks` unchanged.
+- Example: Calling `set_app_policy("com.example.youtube", AppPolicy::Normal)` while `"YouTube"` is `Distracting` returns `Err(CoordinatorError::UnlockWaitRequired)` without touching `launcher_config.json`; calling `confirm_unlock_wait(UnlockResolution::PermanentNormal)` at `30`s remaining returns `Err(CoordinatorError::UnlockWaitNotReady)` while `confirm_unlock_wait(UnlockResolution::TemporaryOneSession)` succeeds; if saving cleared `temporary_unlocks` fails during session completion or abandonment, the coordinator returns `Err(CoordinatorError::Storage(_))` and leaves `active_session`, `active_session.json`, `session_history.json`, alarm state, and `temporary_unlocks` unchanged.
 
 ---
 
@@ -141,12 +150,19 @@ pub enum AppPolicy {
     Distracting,
 }
 
+pub const TEMPORARY_UNLOCK_WAIT_SECS: u32 = 30;
 pub const UNLOCK_WAIT_SECS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnlockResolution {
     TemporaryOneSession,
     PermanentNormal,
+}
+
+impl UnlockResolution {
+    pub const fn required_wait_secs(self) -> u32; // TemporaryOneSession => 30, PermanentNormal => 60
+    pub const fn ready_at_remaining_secs(self) -> u32; // UNLOCK_WAIT_SECS - required_wait_secs
+    pub const fn is_ready_at_remaining(self, remaining_secs: u32) -> bool; // remaining_secs <= ready_at_remaining_secs
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +177,7 @@ impl UnlockWait {
     pub fn start(app: InstalledApp, now_secs: u64) -> Self;
     pub fn evaluate_tick(&mut self, current_epoch_secs: u64) -> u32; // uses math::calculate_remaining_secs
     pub fn remaining_secs(&self) -> u32;
-    pub fn is_ready(&self) -> bool; // last_known_remaining_secs == 0
+    pub fn is_ready_for(&self, resolution: UnlockResolution) -> bool; // delegates to UnlockResolution::is_ready_at_remaining
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -170,40 +186,6 @@ pub struct LauncherConfig {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub temporary_unlocks: BTreeSet<String>,
 }
-
-impl LauncherConfig {
-    pub fn policy_for(&self, package_name: &str) -> AppPolicy;
-    pub fn is_temporarily_unlocked(&self, package_name: &str) -> bool;
-    pub fn has_temporary_unlocks(&self) -> bool;
-    pub fn set_policy(&mut self, package_name: &str, policy: AppPolicy); // removes policy if Normal; clears unlock if != Distracting
-    pub fn grant_temporary_unlock(&mut self, package_name: &str) -> bool; // inserts only if policy == Distracting
-    pub fn revoke_temporary_unlock(&mut self, package_name: &str) -> bool;
-    pub fn clear_temporary_unlocks(&mut self);
-    pub fn normalize(&mut self); // prunes temporary_unlocks where policy != Distracting
-}
-
-pub fn sort_installed_apps(apps: Vec<InstalledApp>) -> Vec<InstalledApp>;
-
-// crates/unscreen-core/src/storage.rs
-impl JsonStore {
-    pub const LAUNCHER_CONFIG_FILE: &'static str = "launcher_config.json";
-    pub fn save_launcher_config(&self, config: &LauncherConfig) -> Result<(), StorageError>;
-    pub fn load_launcher_config(&self) -> Result<LauncherConfig, StorageError>; // Ok(default) if missing/whitespace; calls normalize()
-}
-
-// crates/unscreen-core/src/ports.rs
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LauncherNavEvent { Home, Back, Resume, Pause }
-
-// Added to PlatformError: Launcher(String)
-// Added to MockPlatformServices:
-//   installed_apps: Mutex<Vec<InstalledApp>>,
-//   launched_apps: Mutex<Vec<(String, String)>>,
-//   nav_events: Mutex<VecDeque<LauncherNavEvent>>,
-//   fail_launcher: Mutex<bool>,
-//   set_installed_apps(&self, apps: Vec<InstalledApp>),
-//   push_nav_event(&self, event: LauncherNavEvent),
-//   set_fail_launcher(&self, fail: bool),
 
 // crates/unscreen-app/src/coordinator.rs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -216,41 +198,44 @@ pub enum ViewRoute {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SortedInstalledApps(Vec<InstalledApp>);
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct VisibleApps {
-    pub work_apps: Vec<InstalledApp>,
-    pub occasional_apps: Vec<InstalledApp>,
-    pub all_apps: Vec<InstalledApp>,
-}
-
-pub trait NavCoordinatorHost {
-    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R;
-    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R;
+pub enum ActiveOverlay {
+    FrictionDialog,
+    UnlockWait(UnlockWait),
+    PolicyPicker(InstalledApp),
 }
 
 // Added to CoordinatorError:
 //   BlockedDuringFocus, InvalidPackageName, NoActiveSession,
-//   UnlockWaitRequired, UnlockWaitNotAllowed, UnlockWaitNotReady
+//   UnlockWaitRequired, UnlockWaitNotAllowed, UnlockWaitNotReady,
+//   PolicyPickerNotAllowed
 
 // crates/unscreen-app/src/components/unlock_wait_dialog.rs
-// UnlockWaitDialog props:
+// UnlockWaitDialog props (UNCHANGED):
 //   app_label: String, remaining_secs: u32, error_message: Option<String>,
 //   on_cancel: EventHandler<()>, on_unlock_one_session: EventHandler<()>, on_mark_normal: EventHandler<()>
+// Derives:
+//   one_session_locked = !UnlockResolution::TemporaryOneSession.is_ready_at_remaining(remaining_secs)
+//   permanent_locked = !UnlockResolution::PermanentNormal.is_ready_at_remaining(remaining_secs)
+// Helper copy: "Wait in the foreground: 30s for 1 session, 60s for Normal."
+
+// crates/unscreen-app/src/components/policy_picker_dialog.rs
+// PolicyPickerDialog props:
+//   app_label: String, current_policy: AppPolicy, error_message: Option<String>,
+//   on_select_policy: EventHandler<AppPolicy>, on_cancel: EventHandler<()>
 ```
 
 ### Lifecycle & State Reconciliation
 
-1. **`SessionCoordinator::new(store, platform)`**: Must load `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` and initialize `current_route = ViewRoute::Home`, `friction_dialog_open = false`, `occasional_drawer_open = false`, `active_unlock_wait = None`, and `installed_apps = Vec::new()`.
-2. **`SessionCoordinator::restore_on_launch(&mut self, now_secs: u64)`**: Must reload `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` **before** `self.store.load_active()?` (avoiding the early-return on `Idle`). On `Resumed` or `CompletedJustNow`, must reset `current_route = ViewRoute::Home`, `friction_dialog_open = false`, `occasional_drawer_open = false`, and `active_unlock_wait = None` (running `OC-L12` before mutating state on `CompletedJustNow`).
-3. **Session Transitions (`start_session`, `tick` -> `Completed`, `abandon`, `dismiss_completion`)**: Must reset `self.current_route = ViewRoute::Home`, `self.friction_dialog_open = false`, `self.occasional_drawer_open = false`, and `self.active_unlock_wait = None`.
+1. **`SessionCoordinator::new(store, platform)`**: Must load `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` and initialize `current_route = ViewRoute::Home`, `active_overlay = None`, `occasional_drawer_open = false`, and `installed_apps = Vec::new()`.
+2. **`SessionCoordinator::restore_on_launch(&mut self, now_secs: u64)`**: Must reload `self.launcher_config = self.store.load_launcher_config().unwrap_or_default()` **before** `self.store.load_active()?`. Must clear `self.active_overlay = None` on **every** outcome (`Idle`, `Resumed`, and `CompletedJustNow`); on `Resumed` or `CompletedJustNow`, must also reset `current_route = ViewRoute::Home` and `occasional_drawer_open = false` (running `OC-L12` before mutating state on `CompletedJustNow`).
+3. **Session Transitions (`start_session`, `tick` -> `Completed`, `abandon`, `dismiss_completion`)**: Must reset `self.current_route = ViewRoute::Home`, `self.active_overlay = None`, and `self.occasional_drawer_open = false`.
 4. **Top-Level Render Priority (`App()` in `lib.rs`)**:
+   - Uses a single `modal_error` signal (`Option<String>`) cleared automatically whenever `active_overlay()` is `None` or changes its **overlay identity** (variant + target app `package_name` / `activity_name`), and **must not** clear on `last_known_remaining_secs` tick updates inside `ActiveOverlay::UnlockWait`.
    - If `completed_session().is_some()` -> must render `CompletionView`.
    - Else match `current_route()`:
-     - `ViewRoute::Home` -> must render `ActiveSessionView` (receiving `work_apps`, `occasional_apps`, `show_occasional`, and `show_friction_dialog`) when `active_session().is_some()`, else `PresetPickerView` (displaying only focus presets, `Manage Apps`, and `View History`).
+     - `ViewRoute::Home` -> must render `ActiveSessionView` (receiving `work_apps`, `occasional_apps`, `show_occasional`, and `show_friction_dialog: coord.friction_dialog_open()`) when `active_session().is_some()`, else `PresetPickerView`.
      - `ViewRoute::AllApps` -> must render `AllAppsView` only when `active_session().is_some()`; when `active_session().is_none()`, must render `PresetPickerView`.
-     - `ViewRoute::ManageApps` -> must render `ManageAppsView` passing `(InstalledApp, AppPolicy, bool)` entries (where `bool` is `is_temporarily_unlocked`) plus `active_unlock_wait: Option<UnlockWait>`, rendering `UnlockWaitDialog` when `Some`. Row taps dispatch `set_app_policy(..., next_app_policy)` for non-`Distracting`, `revoke_temporary_unlock` for temporarily unlocked `Distracting`, and `begin_unlock_wait` for locked `Distracting`.
+     - `ViewRoute::ManageApps` -> must render `ManageAppsView` passing `(InstalledApp, AppPolicy, bool)` entries plus `active_unlock_wait: Option<UnlockWait>` and `active_policy_picker: Option<(InstalledApp, AppPolicy)>` (and `modal_error: Option<String>`), rendering `UnlockWaitDialog` or `PolicyPickerDialog` when `Some`. Row taps dispatch `open_policy_picker` for non-`Distracting`, `revoke_temporary_unlock` for temporarily unlocked `Distracting`, and `begin_unlock_wait` for locked `Distracting`. `next_app_policy()` is deleted.
      - `ViewRoute::History` -> must render `HistoryView`.
 
 ### Accessor & Navigation Contracts
@@ -259,25 +244,27 @@ pub trait NavCoordinatorHost {
 - `pub fn installed_apps(&self) -> &[InstalledApp]`
 - `pub fn app_policy(&self, package_name: &str) -> AppPolicy`
 - `pub fn is_temporarily_unlocked(&self, package_name: &str) -> bool`
-- `pub fn active_unlock_wait(&self) -> Option<&UnlockWait>`
+- `pub fn active_overlay(&self) -> Option<&ActiveOverlay>`
+- `pub fn active_unlock_wait(&self) -> Option<&UnlockWait>` (matches `Some(ActiveOverlay::UnlockWait(wait))`)
+- `pub fn active_policy_picker(&self) -> Option<&InstalledApp>` (matches `Some(ActiveOverlay::PolicyPicker(app))`)
 - `pub fn launcher_config(&self) -> &LauncherConfig`
-- `pub fn friction_dialog_open(&self) -> bool`
-- `pub fn set_friction_dialog_open(&mut self, open: bool)`
+- `pub fn friction_dialog_open(&self) -> bool` (matches `Some(ActiveOverlay::FrictionDialog)`)
+- `pub fn set_friction_dialog_open(&mut self, open: bool)`: when `open` is `true`, must set `self.active_overlay = Some(ActiveOverlay::FrictionDialog)` **only** when `self.active_session.is_some()` and `(self.active_overlay.is_none() || matches!(self.active_overlay, Some(ActiveOverlay::FrictionDialog)))` (no-op otherwise, never overwriting `UnlockWait`/`PolicyPicker` or wedging idle `ManageApps`); when `open` is `false`, must clear `self.active_overlay = None` only if currently `ActiveOverlay::FrictionDialog`.
 - `pub fn occasional_drawer_open(&self) -> bool`
 - `pub fn set_occasional_drawer_open(&mut self, open: bool)`
 - `pub fn poll_nav_event(&self) -> Option<LauncherNavEvent>`: must delegate to `PlatformServices::poll_nav_event()`, which atomically returns `None` when `!is_foreground()` and pops FIFO otherwise.
 - `pub fn requeue_nav_event(&self, event: LauncherNavEvent)`: must delegate to `PlatformServices::requeue_nav_event(event)` (`push_front` when `NAV_EVENTS.len() < 64`, or drop the stale incoming `event` as a no-op when `NAV_EVENTS.len() >= 64` so queue length never exceeds 64 and newer back entries are preserved).
 - `pub fn should_apply_nav_event(&self, event: LauncherNavEvent) -> bool`:
-  - `Home`: must return `true` when `current_route != ViewRoute::Home || friction_dialog_open || occasional_drawer_open || active_unlock_wait.is_some()`.
-  - `Back`: must return `true` when `active_unlock_wait.is_some() || friction_dialog_open || completed_session.is_some() || current_route != ViewRoute::Home || occasional_drawer_open`.
-  - `Pause`: must return `true` when `occasional_drawer_open || active_unlock_wait.is_some()`.
-  - `Resume`: must return `true` when `active_unlock_wait.is_some()` (clearing `active_unlock_wait = None` before `tick(now_secs)` runs); otherwise `false` (preserving zero-write behavior).
-- `pub fn should_tick(&self, now_secs: u64) -> bool`: must return `true` when `is_foreground()` and either an active session would change/complete or an active `UnlockWait` would decrement `last_known_remaining_secs`.
+  - `Home`: must return `true` when `current_route != ViewRoute::Home || occasional_drawer_open || active_overlay.is_some()`.
+  - `Back`: must return `true` when `active_overlay.is_some() || completed_session.is_some() || current_route != ViewRoute::Home || occasional_drawer_open`.
+  - `Pause`: must return `true` when `occasional_drawer_open || matches!(active_overlay, Some(ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_)))`.
+  - `Resume`: must return `true` when `matches!(active_overlay, Some(ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_)))` (clearing it before `tick(now_secs)` runs); otherwise `false` (preserving zero-write behavior).
+- `pub fn should_tick(&self, now_secs: u64) -> bool`: must return `true` when `is_foreground()` and either an active session would change/complete or `matches!(active_overlay, Some(ActiveOverlay::UnlockWait(wait)))` would decrement `last_known_remaining_secs`.
 - `pub fn navigate_to(&mut self, route: ViewRoute) -> Result<(), CoordinatorError>`:
   - Must return `Err(CoordinatorError::BlockedDuringFocus)` if `route == ViewRoute::ManageApps && self.active_session.is_some()`.
   - Must return `Err(CoordinatorError::NoActiveSession)` if `route == ViewRoute::AllApps && self.active_session.is_none()`.
   - Must set `self.occasional_drawer_open = false` whenever `route != ViewRoute::Home`.
-  - Must set `self.active_unlock_wait = None` whenever `route != ViewRoute::ManageApps`.
+  - Must clear `self.active_overlay` when `route != ViewRoute::ManageApps && matches!(self.active_overlay, Some(ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_)))`.
 
 ### Operation Contracts (`OC-L1`–`OC-L4`, `OC-L6`–`OC-L12`)
 
@@ -308,39 +295,49 @@ pub trait NavCoordinatorHost {
 - Example: Calling `request_app_launch` while idle returns `Err(CoordinatorError::NoActiveSession)` for both locked `YouTube` (`1 > 2` precedence) and temporarily unlocked `Reddit`; calling it during active focus succeeds for `Reddit` and returns `Err(CoordinatorError::BlockedDuringFocus)` for locked `YouTube`.
 
 #### OC-L6: `SessionCoordinator::on_home_pressed(&mut self)`
-- Must clear `self.active_unlock_wait = None`, `self.friction_dialog_open = false`, `self.occasional_drawer_open = false`, and set `self.current_route = ViewRoute::Home`.
-- Example: Given `current_route() == ViewRoute::ManageApps` with `active_unlock_wait().is_some()`, `on_home_pressed()` clears `active_unlock_wait()` and returns to `ViewRoute::Home`.
+- Must clear `self.active_overlay = None`, `self.occasional_drawer_open = false`, and set `self.current_route = ViewRoute::Home`.
+- Example: Given `ViewRoute::ManageApps` with `ActiveOverlay::PolicyPicker(_)` or `ActiveOverlay::UnlockWait(_)`, `on_home_pressed()` clears `active_overlay()` and returns to `ViewRoute::Home`.
 
 #### OC-L7: `SessionCoordinator::on_back_pressed(&mut self)`
 - Must evaluate in strict priority order:
-  1. If `self.active_unlock_wait.is_some()`: set `self.active_unlock_wait = None` (staying on `ViewRoute::ManageApps`) and return.
-  2. Else if `self.friction_dialog_open`: set `self.friction_dialog_open = false` and return.
-  3. Else if `self.completed_session.is_some()`: call `dismiss_completion()` and return.
-  4. Else if `self.current_route` is `AllApps`, `ManageApps`, or `History`: set `self.current_route = ViewRoute::Home` and return.
-  5. Else (`self.current_route == ViewRoute::Home`): set `self.occasional_drawer_open = false` (no-op if already `false`).
-- Example: Given `current_route() == ViewRoute::ManageApps` and `active_unlock_wait().is_some()`, first `on_back_pressed()` clears `active_unlock_wait()` while keeping `ViewRoute::ManageApps`; second press returns to `ViewRoute::Home`.
+  1. If `self.active_overlay.take().is_some()`: return (keeping `self.current_route` unchanged; `ManageApps` stays on `ManageApps`).
+  2. Else if `self.completed_session.is_some()`: call `dismiss_completion()` and return.
+  3. Else if `self.current_route` is `AllApps`, `ManageApps`, or `History`: set `self.current_route = ViewRoute::Home` and return.
+  4. Else (`self.current_route == ViewRoute::Home`): set `self.occasional_drawer_open = false` (no-op if already `false`).
+- Example: Given `ViewRoute::ManageApps` and `ActiveOverlay::PolicyPicker(_)`, first `on_back_pressed()` clears `active_overlay()` while keeping `ViewRoute::ManageApps`; second press returns to `ViewRoute::Home`.
 
 #### OC-L8: `SessionCoordinator::on_pause_lifecycle(&mut self)`
-- Must set `self.occasional_drawer_open = false` and `self.active_unlock_wait = None` so neither an expanded drawer nor an `UnlockWait` survives `onPause` / task switches.
-- Example: Given `active_unlock_wait().is_some()`, invoking `on_pause_lifecycle()` sets `active_unlock_wait()` to `None`.
+- Must set `self.occasional_drawer_open = false` and clear `self.active_overlay = None` when `matches!(self.active_overlay, Some(ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_)))` (preserving `ActiveOverlay::FrictionDialog` if open).
+- Example: Given `ActiveOverlay::UnlockWait(_)` or `ActiveOverlay::PolicyPicker(_)`, `on_pause_lifecycle()` clears `active_overlay()` to `None`; given `ActiveOverlay::FrictionDialog`, `friction_dialog_open()` remains `true`.
 
 #### OC-L9: `reconcile_nav_wakeup` (`LauncherNavEvent::Resume` & Idle `UnlockWait` Ticks)
-- `drain_nav_events` must dispatch `Pause` (`on_pause_lifecycle`), `Resume` (`cancel_unlock_wait` when `active_unlock_wait.is_some()`), `Home`, and `Back` before calling `tick(now_secs)`.
+- `drain_nav_events` must dispatch `Pause` (`on_pause_lifecycle`), `Resume` (clearing `ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_)` when active), `Home`, and `Back` before calling `tick(now_secs)`.
 - When `is_foreground() && should_tick(now_secs)` is `true`, `reconcile_nav_wakeup` must execute one coalesced `tick(now_secs)` (completing expired sessions or advancing an active idle `UnlockWait` countdown monotonically), and only then run a coalesced `refresh_installed_apps_if_changed` if any `Resume` event was drained.
-- Example: Given an `UnlockWait` open at 15s remaining and a queued `Resume` event (even if `Pause` was dropped under queue overflow), `reconcile_nav_wakeup` clears `active_unlock_wait` during `drain_nav_events` before `tick(now_secs)` runs.
+- Example: Given an `UnlockWait` open at `20`s remaining (or a `PolicyPicker` open) and a queued `Resume` event (even if `Pause` was dropped under queue overflow), `reconcile_nav_wakeup` clears `active_overlay` during `drain_nav_events` before `tick(now_secs)` runs.
 
-#### OC-L10: `begin_unlock_wait`, `cancel_unlock_wait`, `confirm_unlock_wait`
-- `pub fn begin_unlock_wait(&mut self, app: InstalledApp, now_secs: u64) -> Result<(), CoordinatorError>`: must evaluate preconditions in strict precedence order (matching `OC-L3` and `OC-L11`):
+#### OC-L10: `begin_unlock_wait`, `cancel_unlock_wait`, `confirm_unlock_wait`, `open_policy_picker`, `dismiss_policy_picker`, `select_policy_from_picker`
+- `pub fn begin_unlock_wait(&mut self, app: InstalledApp, now_secs: u64) -> Result<(), CoordinatorError>`: must evaluate preconditions in strict precedence order:
   1. `app.package_name.trim().is_empty()` -> must return `Err(CoordinatorError::InvalidPackageName)`.
   2. `self.active_session.is_some()` -> must return `Err(CoordinatorError::BlockedDuringFocus)`.
-  3. `self.active_unlock_wait.is_some()`, `policy != AppPolicy::Distracting`, or `is_temporarily_unlocked(&app.package_name)` -> must return `Err(CoordinatorError::UnlockWaitNotAllowed)` without replacing any active modal.
-  4. Otherwise must set `self.active_unlock_wait = Some(UnlockWait::start(app, now_secs))` and return `Ok(())`.
-- `pub fn cancel_unlock_wait(&mut self)`: must set `self.active_unlock_wait = None`.
+  3. `self.active_overlay.is_some()`, `policy != AppPolicy::Distracting`, or `is_temporarily_unlocked(&app.package_name)` -> must return `Err(CoordinatorError::UnlockWaitNotAllowed)` without replacing any active overlay.
+  4. Otherwise must set `self.active_overlay = Some(ActiveOverlay::UnlockWait(UnlockWait::start(app, now_secs)))` and return `Ok(())`.
+- `pub fn cancel_unlock_wait(&mut self)`: must clear `self.active_overlay = None` if currently `ActiveOverlay::UnlockWait(_)`.
 - `pub fn confirm_unlock_wait(&mut self, resolution: UnlockResolution) -> Result<(), CoordinatorError>`: must evaluate preconditions in strict precedence order:
   1. `self.active_session.is_some()` -> must return `Err(CoordinatorError::BlockedDuringFocus)`.
-  2. No active wait or `!wait.is_ready()` -> must return `Err(CoordinatorError::UnlockWaitNotReady)`.
-  3. Otherwise must stage a cloned `LauncherConfig` (`TemporaryOneSession` -> `grant_temporary_unlock`; `PermanentNormal` -> `set_policy(..., AppPolicy::Normal)`), persist via `self.store.save_launcher_config(&updated)?` (on `Err`, must keep `self.launcher_config` unchanged and keep `self.active_unlock_wait` open at `0`s for retry or cancel), then commit `self.launcher_config = updated` and clear `self.active_unlock_wait = None`.
-- Example: Calling `begin_unlock_wait` with `" "` during active focus returns `Err(CoordinatorError::InvalidPackageName)` (`1 > 2` precedence); calling it for a `Normal` app during active focus returns `Err(CoordinatorError::BlockedDuringFocus)` (`2 > 3` precedence); calling it while idle for a `Normal` app or while a wait is open returns `Err(CoordinatorError::UnlockWaitNotAllowed)`; calling `confirm_unlock_wait` during active focus with no wait open returns `Err(CoordinatorError::BlockedDuringFocus)` (`1 > 2` precedence); calling `confirm_unlock_wait` while idle at 25s remaining returns `Err(CoordinatorError::UnlockWaitNotReady)`; storage failure at 0s returns `Err(CoordinatorError::Storage(_))` and leaves policy unchanged with the modal open at 0s.
+  2. No `ActiveOverlay::UnlockWait(wait)` or `!wait.is_ready_for(resolution)` -> must return `Err(CoordinatorError::UnlockWaitNotReady)`.
+  3. Otherwise must stage a cloned `LauncherConfig` (`TemporaryOneSession` -> `grant_temporary_unlock`; `PermanentNormal` -> `set_policy(..., AppPolicy::Normal)`), persist via `self.store.save_launcher_config(&updated)?` (on `Err`, must keep `self.launcher_config` unchanged and must keep `ActiveOverlay::UnlockWait` open at its current remaining seconds for retry/cancel or continued countdown), then must commit `self.launcher_config = updated` and set `self.active_overlay = None`.
+- `pub fn open_policy_picker(&mut self, app: InstalledApp) -> Result<(), CoordinatorError>`: must evaluate preconditions in strict precedence order:
+  1. `app.package_name.trim().is_empty()` -> must return `Err(CoordinatorError::InvalidPackageName)`.
+  2. `self.active_session.is_some()` -> must return `Err(CoordinatorError::BlockedDuringFocus)`.
+  3. `self.active_overlay.is_some()` or `self.launcher_config.policy_for(&app.package_name) == AppPolicy::Distracting` -> must return `Err(CoordinatorError::PolicyPickerNotAllowed)` without replacing any active overlay.
+  4. Otherwise must set `self.active_overlay = Some(ActiveOverlay::PolicyPicker(app))` and return `Ok(())`.
+- `pub fn dismiss_policy_picker(&mut self)`: must clear `self.active_overlay = None` if currently `ActiveOverlay::PolicyPicker(_)`.
+- `pub fn select_policy_from_picker(&mut self, policy: AppPolicy) -> Result<(), CoordinatorError>`: must evaluate preconditions in strict precedence order:
+  1. `self.active_session.is_some()` -> must return `Err(CoordinatorError::BlockedDuringFocus)`.
+  2. No `ActiveOverlay::PolicyPicker(app)` -> must return `Err(CoordinatorError::PolicyPickerNotAllowed)`.
+  3. Must call `self.set_app_policy(&pkg, policy)?` (on `Err`, must leave `self.launcher_config` unchanged and must keep `ActiveOverlay::PolicyPicker` open for retry or cancel).
+  4. On `Ok(())`, must set `self.active_overlay = None` and return `Ok(())`.
+- Example: Calling `begin_unlock_wait` or `open_policy_picker` with `" "` during active focus returns `Err(CoordinatorError::InvalidPackageName)` (`1 > 2` precedence); calling `begin_unlock_wait` for a `Normal` app or `open_policy_picker` for a `Distracting` app during active focus returns `Err(CoordinatorError::BlockedDuringFocus)` (`2 > 3` precedence); calling `begin_unlock_wait` while idle for a `Normal` app or while another overlay is open returns `Err(CoordinatorError::UnlockWaitNotAllowed)`; calling `open_policy_picker` while idle for a `Distracting` app or while another overlay is open returns `Err(CoordinatorError::PolicyPickerNotAllowed)`; calling `select_policy_from_picker` or `confirm_unlock_wait` during active focus with no overlay open returns `Err(CoordinatorError::BlockedDuringFocus)` (`1 > 2` precedence); calling `select_policy_from_picker` while idle with no picker open returns `Err(CoordinatorError::PolicyPickerNotAllowed)`; calling `select_policy_from_picker(AppPolicy::Work)` while `Maps (Occasional)` is open persists `Work` and clears `active_overlay` (or keeps the picker open on `Err(Storage(_))`); calling `confirm_unlock_wait(TemporaryOneSession)` at `31`s remaining returns `Err(CoordinatorError::UnlockWaitNotReady)`; at `30`s remaining, `TemporaryOneSession` succeeds while `PermanentNormal` returns `Err(CoordinatorError::UnlockWaitNotReady)`; storage failure on `confirm_unlock_wait` at `20`s remaining leaves `UnlockWait` open at `20`s remaining, and storage failure at `0`s leaves `UnlockWait` open at `0`s with policy unchanged.
 
 #### OC-L11: `SessionCoordinator::revoke_temporary_unlock(&mut self, package_name: &str) -> Result<(), CoordinatorError>`
 - Must evaluate preconditions in strict precedence order:
@@ -362,12 +359,12 @@ pub trait NavCoordinatorHost {
 
 **Scenario:** Start a 30-minute focus session, open `Occasional` drawer, launch `Maps`, and press Android Home.
 
-1. **Session Start (`PresetPickerView` -> `SessionCoordinator` -> `JsonStore`):** User taps `30m`. `SessionCoordinator::start_session` schedules the completion alarm via `PlatformServices`, saves `active_session.json` atomically via `JsonStore`, resets navigation state (`occasional_drawer_open = false`), and `App()` renders `ActiveSessionView` with `visible_apps()` (`Work` expanded, `Occasional (1)` collapsed).
+1. **Session Start (`PresetPickerView` -> `SessionCoordinator` -> `JsonStore`):** User taps `30m`. `SessionCoordinator::start_session` schedules the completion alarm via `PlatformServices`, saves `active_session.json` atomically via `JsonStore`, resets navigation state (`occasional_drawer_open = false`, `active_overlay = None`), and `App()` renders `ActiveSessionView` with `visible_apps()` (`Work` expanded, `Occasional (1)` collapsed).
 2. **Drawer Expansion & App Launch (`ActiveSessionView` -> `SessionCoordinator` -> `AndroidPlatformServices`):** User taps `Occasional (1)` (`set_occasional_drawer_open(true)`), then taps `Maps`. `request_app_launch` checks `active_session().is_some()` and `policy == AppPolicy::Occasional`, calls `AndroidPlatformServices::launch_app("com.example.maps", ...)`, resets `current_route = ViewRoute::Home`, and sets `occasional_drawer_open = false`.
 3. **Return via Home (`MainActivity.kt` -> JNI -> `reconcile_nav_wakeup`):** Android invokes `MainActivity.onPause()` (`nativeSetForeground(false)`), then user presses Home: `MainActivity.onResume()` (`nativeSetForeground(true)` -> `LauncherNavEvent::Resume`) and `MainActivity.onNewIntent()` (`nativeOnHomePressed()` -> `LauncherNavEvent::Home`). `reconcile_nav_wakeup` drains `Resume` and `Home`, executes `tick(now_secs)` before refreshing installed apps, and `App()` renders `ActiveSessionView` with the live countdown and collapsed `Occasional` drawer.
 
-### Trace 2: 60s Unlock Wait -> 1-Session Unlock -> Launch -> Auto-Relock
+### Trace 2: Direct Policy Picker + Staged 30s Unlock Wait -> Auto-Relock
 
-1. **Wait Initiation & Tick (`ManageAppsView` -> `SessionCoordinator` -> `UnlockWaitDialog`):** While idle, user taps locked `YouTube`. `begin_unlock_wait` validates preconditions (`OC-L10`) and sets `active_unlock_wait = Some(UnlockWait::start(app, now_secs))`. The 500ms foreground loop in `App()` calls `reconcile_nav_wakeup` -> `should_tick(now_secs)` -> `tick(now_secs)` to decrement `last_known_remaining_secs` monotonically without `FLAG_KEEP_SCREEN_ON`. Any `Pause`/`Resume`/`Home`/`Back` event drained beforehand clears `active_unlock_wait`.
-2. **Confirmation (`UnlockWaitDialog` -> `SessionCoordinator` -> `JsonStore`):** At `0`s, user taps `Unlock for 1 Session`. `confirm_unlock_wait(TemporaryOneSession)` stages `temporary_unlocks.insert("com.example.youtube")`, persists atomically via `JsonStore::save_launcher_config`, commits state, and clears `active_unlock_wait`. `ManageAppsView` renders `"Unlocked (1 session)"`.
-3. **Launch & Auto-Relock (`ActiveSessionView` / `AllAppsView` -> `OC-L12`):** User starts a 30-minute session (`visible_apps().all_apps` includes `YouTube`; `work_apps`/`occasional_apps` exclude it) and launches it via `request_app_launch`. When the session completes (foreground `tick` or `restore_on_launch`) or is abandoned (`abandon`), `SessionCoordinator` persists cleared `temporary_unlocks` atomically before cancelling alarms, recording history, clearing `active_session.json`, or clearing `self.active_session`.
+1. **Direct Policy Switch (`ManageAppsView` -> `PolicyPickerDialog` -> `SessionCoordinator`):** While idle, user taps `Maps (Occasional)`. `open_policy_picker` sets `active_overlay = Some(ActiveOverlay::PolicyPicker(maps))`. User taps `Work`; `select_policy_from_picker(AppPolicy::Work)` calls `set_app_policy`, persists atomically, commits state, and clears `active_overlay = None` without crossing `Distracting`.
+2. **Staged Wait & Confirmation (`ManageAppsView` -> `SessionCoordinator` -> `UnlockWaitDialog`):** User taps locked `YouTube`. `begin_unlock_wait` sets `active_overlay = Some(ActiveOverlay::UnlockWait(UnlockWait::start(youtube, now_secs)))`. The 500ms foreground loop decrements `last_known_remaining_secs` monotonically without `FLAG_KEEP_SCREEN_ON`. At `30`s remaining, `UnlockWaitDialog` enables `"Unlock for 1 Session"` while keeping `"Mark as Normal"` disabled until `0`s. Confirming `TemporaryOneSession` stages `temporary_unlocks.insert("com.example.youtube")`, persists atomically via `JsonStore::save_launcher_config`, commits state, and clears `active_overlay = None`.
+3. **Launch & Auto-Relock (`ActiveSessionView` / `AllAppsView` -> `OC-L12`):** User starts a 30-minute session (`visible_apps().all_apps` includes `YouTube`; `work_apps`/`occasional_apps` exclude it) and launches it via `request_app_launch`. When the session completes or is abandoned, `SessionCoordinator` persists cleared `temporary_unlocks` atomically before cancelling alarms, recording history, clearing `active_session.json`, or clearing `self.active_session`.
