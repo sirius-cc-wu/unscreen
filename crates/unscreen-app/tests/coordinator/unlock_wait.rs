@@ -149,15 +149,15 @@ fn begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         Some("com.youtube")
     );
 
-    h.coord.tick(1018).expect("tick 18s");
+    h.coord.tick(1029).expect("tick to 31s remaining");
     assert_eq!(
         h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
-        Some(42)
+        Some(31)
     );
-    h.coord.tick(1008).expect("backward skew");
+    h.coord.tick(1019).expect("backward skew at 31s");
     assert_eq!(
         h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
-        Some(42)
+        Some(31)
     );
     assert!(matches!(
         h.coord
@@ -170,9 +170,43 @@ fn begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         Err(CoordinatorError::UnlockWaitNotReady)
     ));
 
-    h.coord.tick(1060).expect("reach zero");
-    assert!(h.coord.active_unlock_wait().expect("wait").is_ready());
+    h.coord.tick(1030).expect("reach 30s staged threshold");
+    assert_eq!(
+        h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+        Some(30)
+    );
+    assert!(h
+        .coord
+        .active_unlock_wait()
+        .expect("wait")
+        .is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!h
+        .coord
+        .active_unlock_wait()
+        .expect("wait")
+        .is_ready_for(UnlockResolution::PermanentNormal));
 
+    h.coord.tick(1020).expect("backward skew at 30s");
+    assert_eq!(
+        h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+        Some(30)
+    );
+    assert!(h
+        .coord
+        .active_unlock_wait()
+        .expect("wait")
+        .is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(matches!(
+        h.coord
+            .confirm_unlock_wait(UnlockResolution::PermanentNormal),
+        Err(CoordinatorError::UnlockWaitNotReady)
+    ));
+
+    h.coord.tick(1040).expect("advance to 20s remaining");
+    assert_eq!(
+        h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+        Some(20)
+    );
     {
         let _blocker = h.block_config_rename();
         assert!(matches!(
@@ -183,9 +217,20 @@ fn begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
         assert_eq!(
             h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
-            Some(0)
+            Some(20)
         );
     }
+
+    h.coord.tick(1060).expect("reach zero while still open");
+    assert!(h
+        .coord
+        .active_unlock_wait()
+        .expect("wait")
+        .is_ready_for(UnlockResolution::PermanentNormal));
+    assert_eq!(
+        h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+        Some(0)
+    );
 
     h.coord
         .confirm_unlock_wait(UnlockResolution::TemporaryOneSession)
@@ -206,6 +251,22 @@ fn begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         .begin_unlock_wait(reddit.clone(), 1100)
         .expect("begin reddit wait");
     h.coord.tick(1160).expect("reach zero");
+    {
+        let _blocker = h.block_config_rename();
+        assert!(matches!(
+            h.coord
+                .confirm_unlock_wait(UnlockResolution::PermanentNormal),
+            Err(CoordinatorError::Storage(_))
+        ));
+        assert_eq!(
+            h.coord.app_policy(&reddit.package_name),
+            AppPolicy::Distracting
+        );
+        assert_eq!(
+            h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+            Some(0)
+        );
+    }
     h.coord
         .confirm_unlock_wait(UnlockResolution::PermanentNormal)
         .expect("confirm normal");
@@ -422,12 +483,12 @@ fn unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
     h.coord.abandon(1020).expect("abandon");
 
     h.coord
-        .begin_unlock_wait(youtube, 1100)
+        .begin_unlock_wait(youtube.clone(), 1100)
         .expect("begin wait");
-    h.coord.tick(1145).expect("advance to 15s left");
+    h.coord.tick(1140).expect("advance to 20s left");
     assert_eq!(
         h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
-        Some(15)
+        Some(20)
     );
     h.platform.push_nav_event(LauncherNavEvent::Resume);
     let mut host = SimpleHost {
@@ -435,6 +496,23 @@ fn unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
     };
     unscreen_app::reconcile_nav_wakeup(&mut host, 1160);
     assert!(host.coord.active_unlock_wait().is_none());
+    host.coord
+        .begin_unlock_wait(youtube, 1160)
+        .expect("reopen fresh wait");
+    assert_eq!(
+        host.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+        Some(60)
+    );
+    assert!(!host
+        .coord
+        .active_unlock_wait()
+        .expect("wait")
+        .is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!host
+        .coord
+        .active_unlock_wait()
+        .expect("wait")
+        .is_ready_for(UnlockResolution::PermanentNormal));
 }
 
 /// Verifies temporary unlocks automatically relock on foreground completion, abandon,
@@ -619,4 +697,114 @@ fn zero_write_guard_when_no_temporary_unlocks_exist() {
         std::fs::read_to_string(h.config_path()).expect("read config"),
         "{unreadable"
     );
+}
+
+/// Verifies direct Policy Picker transitions, no-op same policy, cancel, strict error precedence,
+/// mutual exclusion with `UnlockWait`, empty-picker rejection, and fail-closed storage handling.
+#[test]
+fn policy_picker_direct_switch_precedence_and_fail_closed() {
+    let mut h = CoordinatorTestHarness::new();
+    let maps = sample_app("com.example.maps", "Main", "Maps");
+    let camera = sample_app("com.example.camera", "Main", "Camera");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    let blank = sample_app("   ", "Main", "Blank");
+
+    h.coord
+        .set_app_policy(&maps.package_name, AppPolicy::Occasional)
+        .expect("seed maps occasional");
+    h.coord
+        .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
+        .expect("seed youtube distracting");
+
+    assert!(matches!(
+        h.coord.select_policy_from_picker(AppPolicy::Work),
+        Err(CoordinatorError::PolicyPickerNotAllowed)
+    ));
+    assert!(matches!(
+        h.coord.open_policy_picker(youtube.clone()),
+        Err(CoordinatorError::PolicyPickerNotAllowed)
+    ));
+    assert!(h.coord.active_policy_picker().is_none());
+
+    h.coord
+        .open_policy_picker(maps.clone())
+        .expect("open policy picker for maps");
+    assert_eq!(h.coord.active_policy_picker(), Some(&maps));
+
+    assert!(matches!(
+        h.coord.open_policy_picker(camera.clone()),
+        Err(CoordinatorError::PolicyPickerNotAllowed)
+    ));
+    assert!(matches!(
+        h.coord.begin_unlock_wait(youtube.clone(), 1000),
+        Err(CoordinatorError::UnlockWaitNotAllowed)
+    ));
+    assert_eq!(h.coord.active_policy_picker(), Some(&maps));
+
+    h.coord.dismiss_policy_picker();
+    assert!(h.coord.active_policy_picker().is_none());
+    assert_eq!(
+        h.coord.app_policy(&maps.package_name),
+        AppPolicy::Occasional
+    );
+
+    h.coord
+        .open_policy_picker(maps.clone())
+        .expect("reopen policy picker for maps");
+    let before_bytes = std::fs::read(h.config_path()).expect("read config");
+    h.coord
+        .select_policy_from_picker(AppPolicy::Occasional)
+        .expect("same-policy selection succeeds");
+    assert!(h.coord.active_policy_picker().is_none());
+    assert_eq!(
+        std::fs::read(h.config_path()).expect("read config"),
+        before_bytes
+    );
+
+    h.coord
+        .open_policy_picker(maps.clone())
+        .expect("open policy picker for maps again");
+    {
+        let _blocker = h.block_config_rename();
+        assert!(matches!(
+            h.coord.select_policy_from_picker(AppPolicy::Work),
+            Err(CoordinatorError::Storage(_))
+        ));
+        assert_eq!(
+            h.coord.app_policy(&maps.package_name),
+            AppPolicy::Occasional
+        );
+        assert_eq!(h.coord.active_policy_picker(), Some(&maps));
+    }
+
+    h.coord
+        .select_policy_from_picker(AppPolicy::Work)
+        .expect("direct Occasional -> Work succeeds");
+    assert!(h.coord.active_policy_picker().is_none());
+    assert!(h.coord.active_unlock_wait().is_none());
+    assert_eq!(h.coord.app_policy(&maps.package_name), AppPolicy::Work);
+    assert_eq!(h.restart().app_policy(&maps.package_name), AppPolicy::Work);
+
+    h.coord
+        .begin_unlock_wait(youtube.clone(), 1000)
+        .expect("open unlock wait for youtube");
+    assert!(matches!(
+        h.coord.open_policy_picker(camera),
+        Err(CoordinatorError::PolicyPickerNotAllowed)
+    ));
+    h.coord.cancel_unlock_wait();
+
+    h.start_any_session(2_000_000);
+    assert!(matches!(
+        h.coord.open_policy_picker(blank),
+        Err(CoordinatorError::InvalidPackageName)
+    ));
+    assert!(matches!(
+        h.coord.open_policy_picker(youtube),
+        Err(CoordinatorError::BlockedDuringFocus)
+    ));
+    assert!(matches!(
+        h.coord.select_policy_from_picker(AppPolicy::Work),
+        Err(CoordinatorError::BlockedDuringFocus)
+    ));
 }

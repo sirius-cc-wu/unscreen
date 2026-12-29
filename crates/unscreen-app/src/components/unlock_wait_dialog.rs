@@ -1,8 +1,9 @@
-//! Foreground-only 60-second unlock wait modal for temporarily unlocking or reclassifying `Distracting` apps.
+//! Foreground-only staged 30s/60s unlock wait modal for `Distracting` apps.
 
 use dioxus::prelude::*;
+use unscreen_core::UnlockResolution;
 
-/// Modal dialog requiring a 60-second continuous foreground countdown before confirming unlock actions.
+/// Modal dialog requiring 30s foreground wait for 1-session unlock and 60s for `Normal`.
 #[component]
 pub fn UnlockWaitDialog(
     app_label: String,
@@ -12,14 +13,16 @@ pub fn UnlockWaitDialog(
     on_unlock_one_session: EventHandler<()>,
     on_mark_normal: EventHandler<()>,
 ) -> Element {
-    let locked = remaining_secs > 0;
+    let one_session_locked =
+        !UnlockResolution::TemporaryOneSession.is_ready_at_remaining(remaining_secs);
+    let permanent_locked = !UnlockResolution::PermanentNormal.is_ready_at_remaining(remaining_secs);
     let countdown_text = format!("{remaining_secs}s");
-    let primary_style = if locked {
+    let primary_style = if one_session_locked {
         "background-color: #333333; color: #666666; border: none; border-radius: 8px; padding: 12px; font-size: 1rem; font-weight: 600; cursor: not-allowed;"
     } else {
         "background-color: #ffffff; color: #000000; border: none; border-radius: 8px; padding: 12px; font-size: 1rem; font-weight: 600; cursor: pointer;"
     };
-    let secondary_style = if locked {
+    let secondary_style = if permanent_locked {
         "background-color: transparent; color: #666666; border: 1px solid #333333; border-radius: 8px; padding: 10px; font-size: 0.9rem; cursor: not-allowed;"
     } else {
         "background-color: transparent; color: #e57373; border: 1px solid #e57373; border-radius: 8px; padding: 10px; font-size: 0.9rem; cursor: pointer;"
@@ -36,7 +39,7 @@ pub fn UnlockWaitDialog(
                 }
                 p {
                     style: "font-size: 0.9rem; color: #aaaaaa; margin-top: 0; margin-bottom: 16px; line-height: 1.4;",
-                    "Wait in the foreground before unlocking."
+                    "Wait in the foreground: 30s for 1 session, 60s for Normal."
                 }
                 div {
                     style: "font-size: 2.5rem; font-weight: 600; color: #ffffff; margin-bottom: 16px; font-variant-numeric: tabular-nums;",
@@ -52,13 +55,13 @@ pub fn UnlockWaitDialog(
                     style: "display: flex; flex-direction: column; gap: 12px;",
                     button {
                         style: "{primary_style}",
-                        disabled: locked,
+                        disabled: one_session_locked,
                         onclick: move |_| on_unlock_one_session.call(()),
                         "Unlock for 1 Session"
                     }
                     button {
                         style: "{secondary_style}",
-                        disabled: locked,
+                        disabled: permanent_locked,
                         onclick: move |_| on_mark_normal.call(()),
                         "Mark as Normal"
                     }

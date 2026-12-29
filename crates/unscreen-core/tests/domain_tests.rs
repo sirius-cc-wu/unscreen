@@ -7,7 +7,8 @@ use unscreen_core::{
     sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary, DurationPreset,
     FocusSession, InstalledApp, LauncherConfig, LauncherNavEvent, MockPlatformServices,
     PlatformError, PlatformServices, SessionLog, SessionRestoreResult, SessionState,
-    SessionTickResult, UnlockResolution, UnlockWait, MAX_NAV_EVENTS, UNLOCK_WAIT_SECS,
+    SessionTickResult, UnlockResolution, UnlockWait, MAX_NAV_EVENTS, TEMPORARY_UNLOCK_WAIT_SECS,
+    UNLOCK_WAIT_SECS,
 };
 
 /// AC-1.1: Initializing FocusSession::start(DurationPreset::ThirtyMinutes, 1_000_000)
@@ -543,37 +544,55 @@ fn test_unlock_wait_monotonic_countdown_and_clock_skew() {
         label: "YouTube".into(),
     };
     let mut wait = UnlockWait::start(app.clone(), 1000);
+    assert_eq!(TEMPORARY_UNLOCK_WAIT_SECS, 30);
     assert_eq!(UNLOCK_WAIT_SECS, 60);
+    assert_eq!(
+        UnlockResolution::TemporaryOneSession.required_wait_secs(),
+        30
+    );
+    assert_eq!(UnlockResolution::PermanentNormal.required_wait_secs(), 60);
+    assert_eq!(
+        UnlockResolution::TemporaryOneSession.ready_at_remaining_secs(),
+        30
+    );
+    assert_eq!(
+        UnlockResolution::PermanentNormal.ready_at_remaining_secs(),
+        0
+    );
     assert_eq!(wait.app, app);
     assert_eq!(wait.started_at_epoch_secs, 1000);
     assert_eq!(wait.target_end_epoch_secs, 1060);
     assert_eq!(wait.remaining_secs(), 60);
-    assert!(!wait.is_ready());
+    assert!(!wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!wait.is_ready_for(UnlockResolution::PermanentNormal));
 
-    assert_eq!(wait.evaluate_tick(1018), 42);
-    assert_eq!(wait.remaining_secs(), 42);
-    assert!(!wait.is_ready());
+    assert_eq!(wait.evaluate_tick(1029), 31);
+    assert_eq!(wait.remaining_secs(), 31);
+    assert!(!wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!wait.is_ready_for(UnlockResolution::PermanentNormal));
 
-    assert_eq!(wait.evaluate_tick(1008), 42);
-    assert_eq!(wait.remaining_secs(), 42);
-    assert!(!wait.is_ready());
+    assert_eq!(wait.evaluate_tick(1030), 30);
+    assert_eq!(wait.remaining_secs(), 30);
+    assert!(wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!wait.is_ready_for(UnlockResolution::PermanentNormal));
 
-    assert_eq!(wait.evaluate_tick(900), 42);
-    assert_eq!(wait.remaining_secs(), 42);
+    assert_eq!(wait.evaluate_tick(1020), 30);
+    assert_eq!(wait.remaining_secs(), 30);
+    assert!(wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!wait.is_ready_for(UnlockResolution::PermanentNormal));
 
     assert_eq!(wait.evaluate_tick(1059), 1);
-    assert!(!wait.is_ready());
+    assert!(wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(!wait.is_ready_for(UnlockResolution::PermanentNormal));
 
     assert_eq!(wait.evaluate_tick(1060), 0);
     assert_eq!(wait.remaining_secs(), 0);
-    assert!(wait.is_ready());
+    assert!(wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(wait.is_ready_for(UnlockResolution::PermanentNormal));
 
     assert_eq!(wait.evaluate_tick(1200), 0);
-    assert!(wait.is_ready());
-
-    let res_temp = UnlockResolution::TemporaryOneSession;
-    let res_norm = UnlockResolution::PermanentNormal;
-    assert_ne!(res_temp, res_norm);
+    assert!(wait.is_ready_for(UnlockResolution::TemporaryOneSession));
+    assert!(wait.is_ready_for(UnlockResolution::PermanentNormal));
 }
 
 #[test]
@@ -648,8 +667,8 @@ fn next_timestamp(state: &mut u64, start_secs: u64, duration_secs: u64, prev: u6
 
 /// Over 250 deterministic random timestamp sequences, proves monotonic non-increasing
 /// countdowns within `[0, duration]` for `math::calculate_remaining_secs`,
-/// `FocusSession::evaluate_tick`, and `UnlockWait::evaluate_tick`, and proves
-/// `UnlockWait::is_ready()` never reverts from `true` to `false`.
+/// `FocusSession::evaluate_tick`, and `UnlockWait::evaluate_tick`, and proves staged
+/// `UnlockWait::is_ready_for()` thresholds never revert from `true` to `false`.
 #[test]
 fn monotonic_countdown_and_clock_skew_invariants() {
     let app = InstalledApp {
@@ -675,7 +694,8 @@ fn monotonic_countdown_and_clock_skew_invariants() {
         let mut prev_session_rem = preset_secs;
         let mut wait = UnlockWait::start(app.clone(), math_start);
         let mut prev_wait_rem = UNLOCK_WAIT_SECS;
-        let mut seen_ready = wait.is_ready();
+        let mut seen_temp_ready = wait.is_ready_for(UnlockResolution::TemporaryOneSession);
+        let mut seen_perm_ready = wait.is_ready_for(UnlockResolution::PermanentNormal);
         let mut prev_ts = math_start;
 
         for _ in 0..40 {
@@ -705,10 +725,19 @@ fn monotonic_countdown_and_clock_skew_invariants() {
             assert!(wait_rem <= prev_wait_rem);
             assert!(wait_rem <= UNLOCK_WAIT_SECS);
             assert_eq!(wait.remaining_secs(), wait_rem);
-            if seen_ready {
-                assert!(wait.is_ready());
+            let temp_ready = wait.is_ready_for(UnlockResolution::TemporaryOneSession);
+            let perm_ready = wait.is_ready_for(UnlockResolution::PermanentNormal);
+            if seen_temp_ready {
+                assert!(temp_ready);
             }
-            seen_ready |= wait.is_ready();
+            if seen_perm_ready {
+                assert!(perm_ready);
+            }
+            if perm_ready {
+                assert!(temp_ready);
+            }
+            seen_temp_ready |= temp_ready;
+            seen_perm_ready |= perm_ready;
             prev_wait_rem = wait_rem;
         }
     }
