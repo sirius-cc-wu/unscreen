@@ -349,8 +349,8 @@ cmd_prove_lifecycle() {
     cmd_abandon
 
     local tmp_xml="$TMP_DIR/prove_ui.xml"
-    cmd_tap_text "10m"
-    cmd_wait_text "TARGET: 10M" 10
+    cmd_tap_text "5m"
+    cmd_wait_text "TARGET: 5M" 10
 
     cmd_snapshot "lifecycle-before-pause"
     local t_before1 t_before2
@@ -386,7 +386,7 @@ cmd_prove_lifecycle() {
     fi
     sleep 1
     cmd_snapshot "lifecycle-after-resume-tap"
-    if grep -qF 'text="TARGET: 10M"' "$ARTIFACT_ROOT/lifecycle-after-resume-tap/ui.xml"; then
+    if grep -qF 'text="TARGET: 5M"' "$ARTIFACT_ROOT/lifecycle-after-resume-tap/ui.xml"; then
         echo "FAIL (post-resume): onclick(\"All Apps\") did not respond after onPause -> onResume" >&2
         status=1
     else
@@ -414,8 +414,8 @@ cmd_prove_lifecycle_burst() {
     cmd_abandon
 
     local tmp_xml="$TMP_DIR/prove_burst_ui.xml"
-    cmd_tap_text "10m"
-    cmd_wait_text "TARGET: 10M" 10
+    cmd_tap_text "5m"
+    cmd_wait_text "TARGET: 5M" 10
 
     cmd_snapshot "lifecycle-burst-before"
     local t_before1 t_before2
@@ -460,7 +460,7 @@ cmd_prove_lifecycle_burst() {
     fi
     sleep 1
     cmd_snapshot "lifecycle-burst-after-tap"
-    if grep -qF 'text="TARGET: 10M"' "$ARTIFACT_ROOT/lifecycle-burst-after-tap/ui.xml"; then
+    if grep -qF 'text="TARGET: 5M"' "$ARTIFACT_ROOT/lifecycle-burst-after-tap/ui.xml"; then
         echo "FAIL (burst post-resume): onclick(\"All Apps\") did not respond after $cycles rapid transitions" >&2
         status=1
     else

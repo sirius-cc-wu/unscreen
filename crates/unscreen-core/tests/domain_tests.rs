@@ -234,6 +234,7 @@ fn test_ac_1_6_aggregate_daily_totals() {
 
 #[test]
 fn test_all_presets_configuration() {
+    assert_eq!(DurationPreset::FiveMinutes.as_seconds(), 300);
     assert_eq!(DurationPreset::TenMinutes.as_seconds(), 600);
     assert_eq!(DurationPreset::TwentyMinutes.as_seconds(), 1200);
     assert_eq!(DurationPreset::ThirtyMinutes.as_seconds(), 1800);
@@ -243,6 +244,7 @@ fn test_all_presets_configuration() {
     assert_eq!(DurationPreset::OneHundredTwentyMinutes.as_seconds(), 7200);
     assert_eq!(DurationPreset::SevenHours.as_seconds(), 25_200);
 
+    assert_eq!(DurationPreset::FiveMinutes.as_str(), "5m");
     assert_eq!(DurationPreset::TenMinutes.as_str(), "10m");
     assert_eq!(DurationPreset::TwentyMinutes.as_str(), "20m");
     assert_eq!(DurationPreset::ThirtyMinutes.as_str(), "30m");
@@ -253,6 +255,8 @@ fn test_all_presets_configuration() {
     assert_eq!(DurationPreset::SevenHours.as_str(), "7h");
 
     assert_eq!(DurationPreset::ALL.len(), 8);
+    assert_eq!(DurationPreset::ALL[0], DurationPreset::FiveMinutes);
+    assert!(!DurationPreset::ALL.contains(&DurationPreset::TenMinutes));
     assert_eq!(
         DurationPreset::ALL.last(),
         Some(&DurationPreset::SevenHours)
