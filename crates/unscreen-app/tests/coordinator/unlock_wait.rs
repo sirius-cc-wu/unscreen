@@ -1,136 +1,59 @@
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::Arc;
-use tempfile::{tempdir, TempDir};
-use unscreen_app::coordinator::{CoordinatorError, SessionCoordinator, ViewRoute, VisibleApps};
-use unscreen_app::platform::DesktopMockPlatform;
-use unscreen_app::NavCoordinatorHost;
+use crate::harness::{assert_nav_predicates, sample_app, CoordinatorTestHarness, SimpleHost};
+use unscreen_app::coordinator::{CoordinatorError, ViewRoute, VisibleApps};
 use unscreen_core::{
-    AppPolicy, DurationPreset, InstalledApp, JsonStore, LauncherNavEvent, SessionRestoreResult,
-    SessionState, SessionTickResult, UnlockResolution,
+    AppPolicy, LauncherNavEvent, SessionRestoreResult, SessionState, SessionTickResult,
+    UnlockResolution,
 };
 
-struct UnlockWaitHarness {
-    tmp: TempDir,
-    store: JsonStore,
-    platform: Arc<DesktopMockPlatform>,
-    coord: SessionCoordinator,
-    base_dir_locked: bool,
-    config_replaced_with_dir: bool,
-}
+const ALL_POLICIES: [AppPolicy; 4] = [
+    AppPolicy::Normal,
+    AppPolicy::Work,
+    AppPolicy::Occasional,
+    AppPolicy::Distracting,
+];
 
-impl UnlockWaitHarness {
-    fn new() -> Self {
-        let tmp = tempdir().expect("tempdir");
-        let store = JsonStore::new(tmp.path()).expect("store");
-        let platform = Arc::new(DesktopMockPlatform::new());
-        let coord = SessionCoordinator::new(store.clone(), platform.clone());
-        Self {
-            tmp,
-            store,
-            platform,
-            coord,
-            base_dir_locked: false,
-            config_replaced_with_dir: false,
-        }
-    }
-
-    fn app(package_name: &str, activity_name: &str, label: &str) -> InstalledApp {
-        InstalledApp {
-            package_name: package_name.to_string(),
-            activity_name: activity_name.to_string(),
-            label: label.to_string(),
-        }
-    }
-
-    fn config_path(&self) -> PathBuf {
-        self.tmp.path().join(JsonStore::LAUNCHER_CONFIG_FILE)
-    }
-
-    fn seed_apps(&mut self, apps: Vec<InstalledApp>) {
-        self.platform.set_installed_apps(apps);
-        let sorted = self
-            .coord
-            .query_sorted_installed_apps()
-            .expect("query apps");
-        self.coord.apply_sorted_installed_apps(sorted);
-    }
-
-    fn grant_one_session_unlock(&mut self, app: &InstalledApp, start_secs: u64) {
-        self.coord
-            .begin_unlock_wait(app.clone(), start_secs)
-            .expect("begin unlock wait");
-        self.coord.tick(start_secs + 60).expect("advance to zero");
-        self.coord
-            .confirm_unlock_wait(UnlockResolution::TemporaryOneSession)
-            .expect("confirm temporary unlock");
-    }
-
-    fn block_config_rename_with_dir(&mut self) -> Option<Vec<u8>> {
-        let path = self.config_path();
-        let backup = std::fs::read(&path).ok();
-        if path.exists() {
-            std::fs::remove_file(&path).expect("remove config file");
-        }
-        std::fs::create_dir(&path).expect("create blocking config dir");
-        self.config_replaced_with_dir = true;
-        backup
-    }
-
-    fn restore_config_file(&mut self, backup: Option<Vec<u8>>) {
-        if self.config_replaced_with_dir {
-            let path = self.config_path();
-            let _ = std::fs::remove_dir(&path);
-            if let Some(bytes) = backup {
-                std::fs::write(&path, bytes).expect("restore config bytes");
-            }
-            self.config_replaced_with_dir = false;
-        }
-    }
-
-    fn set_base_dir_readonly(&mut self, readonly: bool) {
-        let mode = if readonly { 0o555 } else { 0o755 };
-        let perms = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(self.tmp.path(), perms).expect("set dir permissions");
-        self.base_dir_locked = readonly;
-    }
-
-    fn restart(&self) -> SessionCoordinator {
-        SessionCoordinator::new(self.store.clone(), self.platform.clone())
-    }
-}
-
-impl Drop for UnlockWaitHarness {
-    fn drop(&mut self) {
-        if self.base_dir_locked {
-            let perms = std::fs::Permissions::from_mode(0o755);
-            let _ = std::fs::set_permissions(self.tmp.path(), perms);
-        }
-        if self.config_replaced_with_dir {
-            let _ = std::fs::remove_dir(self.config_path());
-        }
-    }
-}
-
-struct SimpleHost {
-    coord: SessionCoordinator,
-}
-
-impl NavCoordinatorHost for SimpleHost {
-    fn peek_coord<R>(&self, f: impl FnOnce(&SessionCoordinator) -> R) -> R {
-        f(&self.coord)
-    }
-
-    fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R {
-        f(&mut self.coord)
-    }
-}
-
+/// Exhaustive 4×4 `AppPolicy × AppPolicy` matrix proving `set_app_policy(from, to)`
+/// returns `Err(UnlockWaitRequired)` iff `from == Distracting && to != Distracting`,
+/// and persists every allowed transition across restart.
 #[test]
-fn test_set_app_policy_precedence_and_noop_guard() {
-    let mut h = UnlockWaitHarness::new();
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
-    let maps = UnlockWaitHarness::app("com.example.maps", "Main", "Maps");
+fn set_app_policy_exhaustive_transition_matrix() {
+    for from in ALL_POLICIES {
+        for to in ALL_POLICIES {
+            let mut h = CoordinatorTestHarness::new();
+            let pkg = "com.example.matrix";
+            h.coord
+                .set_app_policy(pkg, from)
+                .expect("seed initial policy");
+
+            let result = h.coord.set_app_policy(pkg, to);
+            let expects_wait = from == AppPolicy::Distracting && to != AppPolicy::Distracting;
+
+            if expects_wait {
+                assert!(
+                    matches!(result, Err(CoordinatorError::UnlockWaitRequired)),
+                    "expected UnlockWaitRequired for {from:?} -> {to:?}, got {result:?}"
+                );
+                assert_eq!(h.coord.app_policy(pkg), from);
+                assert_eq!(h.restart().app_policy(pkg), from);
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "expected Ok for {from:?} -> {to:?}, got {result:?}"
+                );
+                assert_eq!(h.coord.app_policy(pkg), to);
+                assert_eq!(h.restart().app_policy(pkg), to);
+            }
+        }
+    }
+}
+
+/// Verifies `set_app_policy` same-policy no-op guard, unlock-wait gate, storage fail-closed
+/// rollback, invalid package rejection, and focus-session precedence.
+#[test]
+fn set_app_policy_precedence_and_noop_guard() {
+    let mut h = CoordinatorTestHarness::new();
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    let maps = sample_app("com.example.maps", "Main", "Maps");
 
     h.coord
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
@@ -158,18 +81,17 @@ fn test_set_app_policy_precedence_and_noop_guard() {
         assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
     }
 
-    let backup = h.block_config_rename_with_dir();
-    assert!(matches!(
-        h.coord
-            .set_app_policy(&maps.package_name, AppPolicy::Occasional),
-        Err(CoordinatorError::Storage(_))
-    ));
-    assert_eq!(h.coord.app_policy(&maps.package_name), AppPolicy::Normal);
-    h.restore_config_file(backup);
+    {
+        let _blocker = h.block_config_rename();
+        assert!(matches!(
+            h.coord
+                .set_app_policy(&maps.package_name, AppPolicy::Occasional),
+            Err(CoordinatorError::Storage(_))
+        ));
+        assert_eq!(h.coord.app_policy(&maps.package_name), AppPolicy::Normal);
+    }
 
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session");
+    h.start_any_session(2_000_000);
     assert!(matches!(
         h.coord.set_app_policy("  ", AppPolicy::Work),
         Err(CoordinatorError::InvalidPackageName)
@@ -181,13 +103,15 @@ fn test_set_app_policy_precedence_and_noop_guard() {
     ));
 }
 
+/// Verifies preconditions, monotonic backward-skew handling, fail-closed storage error,
+/// and both temporary and permanent resolutions for unlock-wait flows.
 #[test]
-fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
-    let mut h = UnlockWaitHarness::new();
-    let camera = UnlockWaitHarness::app("com.example.camera", "Main", "Camera");
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
-    let reddit = UnlockWaitHarness::app("com.reddit", "Main", "Reddit");
-    let blank = UnlockWaitHarness::app("   ", "Main", "Blank");
+fn begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
+    let mut h = CoordinatorTestHarness::new();
+    let camera = sample_app("com.example.camera", "Main", "Camera");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    let reddit = sample_app("com.reddit", "Main", "Reddit");
+    let blank = sample_app("   ", "Main", "Blank");
 
     h.coord
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
@@ -249,18 +173,19 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
     h.coord.tick(1060).expect("reach zero");
     assert!(h.coord.active_unlock_wait().expect("wait").is_ready());
 
-    let backup = h.block_config_rename_with_dir();
-    assert!(matches!(
-        h.coord
-            .confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
-        Err(CoordinatorError::Storage(_))
-    ));
-    assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
-    assert_eq!(
-        h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
-        Some(0)
-    );
-    h.restore_config_file(backup);
+    {
+        let _blocker = h.block_config_rename();
+        assert!(matches!(
+            h.coord
+                .confirm_unlock_wait(UnlockResolution::TemporaryOneSession),
+            Err(CoordinatorError::Storage(_))
+        ));
+        assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
+        assert_eq!(
+            h.coord.active_unlock_wait().map(|w| w.remaining_secs()),
+            Some(0)
+        );
+    }
 
     h.coord
         .confirm_unlock_wait(UnlockResolution::TemporaryOneSession)
@@ -293,9 +218,7 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
         .policies
         .contains_key(&reddit.package_name));
 
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session");
+    h.start_any_session(2_000_000);
     assert!(matches!(
         h.coord.begin_unlock_wait(blank, 2000),
         Err(CoordinatorError::InvalidPackageName)
@@ -311,10 +234,12 @@ fn test_begin_and_confirm_unlock_wait_preconditions_and_resolutions() {
     ));
 }
 
+/// Verifies `revoke_temporary_unlock` is a zero-write no-op when absent, fails closed
+/// on storage errors, and is blocked during active focus sessions.
 #[test]
-fn test_revoke_temporary_unlock_preconditions_and_fail_closed() {
-    let mut h = UnlockWaitHarness::new();
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
+fn revoke_temporary_unlock_preconditions_and_fail_closed() {
+    let mut h = CoordinatorTestHarness::new();
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
 
     h.coord
         .revoke_temporary_unlock(&youtube.package_name)
@@ -327,13 +252,14 @@ fn test_revoke_temporary_unlock_preconditions_and_fail_closed() {
     h.grant_one_session_unlock(&youtube, 1000);
     assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
 
-    let backup = h.block_config_rename_with_dir();
-    assert!(matches!(
-        h.coord.revoke_temporary_unlock(&youtube.package_name),
-        Err(CoordinatorError::Storage(_))
-    ));
-    assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
-    h.restore_config_file(backup);
+    {
+        let _blocker = h.block_config_rename();
+        assert!(matches!(
+            h.coord.revoke_temporary_unlock(&youtube.package_name),
+            Err(CoordinatorError::Storage(_))
+        ));
+        assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
+    }
 
     h.coord
         .revoke_temporary_unlock(&youtube.package_name)
@@ -345,9 +271,7 @@ fn test_revoke_temporary_unlock_preconditions_and_fail_closed() {
     );
 
     h.grant_one_session_unlock(&youtube, 1200);
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session");
+    h.start_any_session(2_000_000);
     assert!(matches!(
         h.coord.revoke_temporary_unlock("  "),
         Err(CoordinatorError::InvalidPackageName)
@@ -359,12 +283,14 @@ fn test_revoke_temporary_unlock_preconditions_and_fail_closed() {
     assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
 }
 
+/// Verifies temporarily unlocked distracting apps appear and launch only during active
+/// focus sessions while non-unlocked distracting apps stay hidden and blocked.
 #[test]
-fn test_temporarily_unlocked_visibility_and_launch_gating() {
-    let mut h = UnlockWaitHarness::new();
-    let camera = UnlockWaitHarness::app("com.example.camera", "Main", "Camera");
-    let reddit = UnlockWaitHarness::app("com.reddit", "Main", "Reddit");
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
+fn temporarily_unlocked_visibility_and_launch_gating() {
+    let mut h = CoordinatorTestHarness::new();
+    let camera = sample_app("com.example.camera", "Main", "Camera");
+    let reddit = sample_app("com.reddit", "Main", "Reddit");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
     h.seed_apps(vec![camera.clone(), reddit.clone(), youtube.clone()]);
 
     h.coord
@@ -393,9 +319,7 @@ fn test_temporarily_unlocked_visibility_and_launch_gating() {
     assert!(restarted.is_temporarily_unlocked(&reddit.package_name));
     assert!(!restarted.is_temporarily_unlocked(&youtube.package_name));
 
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session");
+    h.start_any_session(2_000_000);
     assert_eq!(
         h.coord.visible_apps(),
         VisibleApps {
@@ -418,10 +342,12 @@ fn test_temporarily_unlocked_visibility_and_launch_gating() {
     );
 }
 
+/// Verifies unlock-wait cancellation across nav, lifecycle, restore, session start,
+/// and resume wakeup reconciliation.
 #[test]
-fn test_unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
-    let mut h = UnlockWaitHarness::new();
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
+fn unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
+    let mut h = CoordinatorTestHarness::new();
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
     h.coord
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
         .expect("mark youtube distracting");
@@ -432,10 +358,7 @@ fn test_unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
     h.coord
         .begin_unlock_wait(youtube.clone(), 1000)
         .expect("begin wait");
-    assert!(h.coord.should_apply_nav_event(LauncherNavEvent::Back));
-    assert!(h.coord.should_apply_nav_event(LauncherNavEvent::Home));
-    assert!(h.coord.should_apply_nav_event(LauncherNavEvent::Pause));
-    assert!(h.coord.should_apply_nav_event(LauncherNavEvent::Resume));
+    assert_nav_predicates(&h.coord, [true, true, true, true]);
 
     h.coord.on_back_pressed();
     assert!(h.coord.active_unlock_wait().is_none());
@@ -494,9 +417,7 @@ fn test_unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
     h.coord
         .begin_unlock_wait(youtube.clone(), 1000)
         .expect("begin wait");
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 1_010_000)
-        .expect("start session cancels wait");
+    h.start_any_session(1_010_000);
     assert!(h.coord.active_unlock_wait().is_none());
     h.coord.abandon(1020).expect("abandon");
 
@@ -516,11 +437,13 @@ fn test_unlock_wait_cancellation_lifecycle_and_overflow_safe_resume() {
     assert!(host.coord.active_unlock_wait().is_none());
 }
 
+/// Verifies temporary unlocks automatically relock on foreground completion, abandon,
+/// and launch restore after background completion.
 #[test]
-fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
-    let mut h = UnlockWaitHarness::new();
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
-    let reddit = UnlockWaitHarness::app("com.reddit", "Main", "Reddit");
+fn auto_relock_on_foreground_completion_restore_and_abandon() {
+    let mut h = CoordinatorTestHarness::new();
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+    let reddit = sample_app("com.reddit", "Main", "Reddit");
     h.coord
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
         .expect("youtube distracting");
@@ -530,10 +453,11 @@ fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
 
     h.grant_one_session_unlock(&youtube, 1000);
     h.grant_one_session_unlock(&reddit, 1100);
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session 1");
-    let res = h.coord.tick(2600).expect("complete session 1");
+    let first = h.start_any_session(2_000_000);
+    let res = h
+        .coord
+        .tick(first.target_end_epoch_secs)
+        .expect("complete session 1");
     assert!(matches!(res, Some(SessionTickResult::Completed(_))));
     assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
     assert!(!h.coord.is_temporarily_unlocked(&reddit.package_name));
@@ -546,10 +470,10 @@ fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
     h.coord.dismiss_completion().expect("dismiss");
     h.grant_one_session_unlock(&youtube, 3000);
     h.grant_one_session_unlock(&reddit, 3100);
+    let second = h.start_any_session(4_000_000);
     h.coord
-        .start_session(DurationPreset::TenMinutes, 4_000_000)
-        .expect("start session 2");
-    h.coord.abandon(4100).expect("abandon session 2");
+        .abandon(second.started_at_epoch_secs + 100)
+        .expect("abandon session 2");
     assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
     assert!(!h.coord.is_temporarily_unlocked(&reddit.package_name));
     assert!(!h
@@ -559,12 +483,10 @@ fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
         .has_temporary_unlocks());
 
     h.grant_one_session_unlock(&youtube, 5000);
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 6_000_000)
-        .expect("start session 3");
+    let third = h.start_any_session(6_000_000);
     let mut restarted = h.restart();
     let restore = restarted
-        .restore_on_launch(6700)
+        .restore_on_launch(third.target_end_epoch_secs + 100)
         .expect("background completion restore");
     assert!(matches!(restore, SessionRestoreResult::CompletedJustNow(_)));
     assert!(!restarted.is_temporarily_unlocked(&youtube.package_name));
@@ -575,53 +497,62 @@ fn test_auto_relock_on_foreground_completion_restore_and_abandon() {
         .has_temporary_unlocks());
 }
 
+/// Verifies storage failures during auto-relock on tick completion and abandon leave
+/// session state, history, unlocks, and platform counters untouched and retry cleanly.
 #[test]
-fn test_auto_relock_storage_failure_is_fail_closed_and_retries_cleanly() {
-    let mut h = UnlockWaitHarness::new();
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
+fn auto_relock_storage_failure_is_fail_closed_and_retries_cleanly() {
+    let mut h = CoordinatorTestHarness::new();
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
     h.coord
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
         .expect("youtube distracting");
     h.grant_one_session_unlock(&youtube, 1000);
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session");
-    h.coord.tick(2100).expect("tick 100s");
+    let session = h.start_any_session(2_000_000);
+    let mid_tick = session.started_at_epoch_secs + 100;
+    let expected_remaining = session.last_known_remaining_secs - 100;
+    h.coord.tick(mid_tick).expect("tick 100s");
     assert_eq!(
         h.coord
             .active_session()
             .expect("active")
             .last_known_remaining_secs,
-        500
+        expected_remaining
     );
 
-    let backup = h.block_config_rename_with_dir();
-    assert!(matches!(
-        h.coord.tick(2600),
-        Err(CoordinatorError::Storage(_))
-    ));
-    let active_after_tick_err = h.coord.active_session().expect("session remains active");
-    assert_eq!(active_after_tick_err.state, SessionState::Active);
-    assert_eq!(active_after_tick_err.last_known_remaining_secs, 500);
-    assert!(h.coord.completed_session().is_none());
-    assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
-    assert!(h.store.load_active().expect("load active").is_some());
-    assert!(h.coord.load_history().expect("history").is_empty());
-    assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
-    assert_eq!(*h.platform.haptic_count.lock().unwrap(), 0);
+    {
+        let _blocker = h.block_config_rename();
+        assert!(matches!(
+            h.coord.tick(session.target_end_epoch_secs),
+            Err(CoordinatorError::Storage(_))
+        ));
+        let active_after_tick_err = h.coord.active_session().expect("session remains active");
+        assert_eq!(active_after_tick_err.state, SessionState::Active);
+        assert_eq!(
+            active_after_tick_err.last_known_remaining_secs,
+            expected_remaining
+        );
+        assert!(h.coord.completed_session().is_none());
+        assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
+        assert!(h.store.load_active().expect("load active").is_some());
+        assert!(h.coord.load_history().expect("history").is_empty());
+        assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
+        assert_eq!(*h.platform.haptic_count.lock().unwrap(), 0);
 
-    assert!(matches!(
-        h.coord.abandon(2200),
-        Err(CoordinatorError::Storage(_))
-    ));
-    assert!(h.coord.active_session().is_some());
-    assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
-    assert!(h.store.load_active().expect("load active").is_some());
-    assert!(h.coord.load_history().expect("history").is_empty());
-    assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
+        assert!(matches!(
+            h.coord.abandon(mid_tick + 100),
+            Err(CoordinatorError::Storage(_))
+        ));
+        assert!(h.coord.active_session().is_some());
+        assert!(h.coord.is_temporarily_unlocked(&youtube.package_name));
+        assert!(h.store.load_active().expect("load active").is_some());
+        assert!(h.coord.load_history().expect("history").is_empty());
+        assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
+    }
 
-    h.restore_config_file(backup);
-    let retried = h.coord.tick(2600).expect("retry completion succeeds");
+    let retried = h
+        .coord
+        .tick(session.target_end_epoch_secs)
+        .expect("retry completion succeeds");
     assert!(matches!(retried, Some(SessionTickResult::Completed(_))));
     assert!(h.coord.active_session().is_none());
     assert!(!h.coord.is_temporarily_unlocked(&youtube.package_name));
@@ -629,32 +560,34 @@ fn test_auto_relock_storage_failure_is_fail_closed_and_retries_cleanly() {
     assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 1);
 }
 
+/// Verifies storage failure during launch-restore completion leaves persisted state intact
+/// and succeeds cleanly once the store directory becomes writable again.
 #[test]
-fn test_restore_completion_storage_failure_is_fail_closed() {
-    let mut h = UnlockWaitHarness::new();
-    let youtube = UnlockWaitHarness::app("com.youtube", "Main", "YouTube");
+fn restore_completion_storage_failure_is_fail_closed() {
+    let mut h = CoordinatorTestHarness::new();
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
     h.coord
         .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
         .expect("youtube distracting");
     h.grant_one_session_unlock(&youtube, 1000);
-    h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session");
+    let session = h.start_any_session(2_000_000);
+    let after_end = session.target_end_epoch_secs + 100;
 
     let mut restarted = h.restart();
-    h.set_base_dir_readonly(true);
-    let result = restarted.restore_on_launch(2700);
-    assert!(matches!(result, Err(CoordinatorError::Storage(_))));
-    assert!(restarted.active_session().is_none());
-    assert!(restarted.completed_session().is_none());
-    assert!(restarted.is_temporarily_unlocked(&youtube.package_name));
-    assert!(h.store.load_active().expect("load active").is_some());
-    assert!(restarted.load_history().expect("history").is_empty());
-    assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
+    {
+        let _dir_guard = h.lock_base_dir();
+        let result = restarted.restore_on_launch(after_end);
+        assert!(matches!(result, Err(CoordinatorError::Storage(_))));
+        assert!(restarted.active_session().is_none());
+        assert!(restarted.completed_session().is_none());
+        assert!(restarted.is_temporarily_unlocked(&youtube.package_name));
+        assert!(h.store.load_active().expect("load active").is_some());
+        assert!(restarted.load_history().expect("history").is_empty());
+        assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 0);
+    }
 
-    h.set_base_dir_readonly(false);
     let retried = restarted
-        .restore_on_launch(2700)
+        .restore_on_launch(after_end)
         .expect("retry restore succeeds");
     assert!(matches!(retried, SessionRestoreResult::CompletedJustNow(_)));
     assert!(!restarted.is_temporarily_unlocked(&youtube.package_name));
@@ -662,25 +595,25 @@ fn test_restore_completion_storage_failure_is_fail_closed() {
     assert_eq!(*h.platform.alarm_cancel_count.lock().unwrap(), 1);
 }
 
+/// Verifies session completion and abandonment avoid touching launcher config when no
+/// temporary unlocks exist.
 #[test]
-fn test_zero_write_guard_when_no_temporary_unlocks_exist() {
-    let mut h = UnlockWaitHarness::new();
+fn zero_write_guard_when_no_temporary_unlocks_exist() {
+    let mut h = CoordinatorTestHarness::new();
     std::fs::write(h.config_path(), b"{unreadable").expect("write unreadable config");
+    let first = h.start_any_session(1_000_000);
     h.coord
-        .start_session(DurationPreset::TenMinutes, 1_000_000)
-        .expect("start session");
-    h.coord.tick(1600).expect("complete without writing config");
+        .tick(first.target_end_epoch_secs)
+        .expect("complete without writing config");
     assert_eq!(
         std::fs::read_to_string(h.config_path()).expect("read config"),
         "{unreadable"
     );
 
     h.coord.dismiss_completion().expect("dismiss");
+    let second = h.start_any_session(2_000_000);
     h.coord
-        .start_session(DurationPreset::TenMinutes, 2_000_000)
-        .expect("start session 2");
-    h.coord
-        .abandon(2100)
+        .abandon(second.started_at_epoch_secs + 100)
         .expect("abandon without writing config");
     assert_eq!(
         std::fs::read_to_string(h.config_path()).expect("read config"),
