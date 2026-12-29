@@ -9,7 +9,7 @@
 - `AFS-6`: `Wake-Up: Off` / `Wake-Up: On` pure text-only OLED button below `"Turn screen off to focus"` toggles per-session continuous Alarm-channel wake-up (`AlarmManager.setAlarmClock` + `WakeupAlarmService` + lock-screen `WakeupAlarmActivity`).
 
 ## How to get to it (user POV)
-Tap any focus preset (`10m`–`7h`) on `PresetPickerView`.
+Tap any focus preset (`5m`–`7h`) on `PresetPickerView`.
 
 ## Driving it with `scripts/verify-device.sh`
 1. From `home-preset-picker`, start a session (e.g. `scripts/verify-device.sh tap-text "7h"` → `scripts/verify-device.sh wait-text "TARGET: 7H" 10`).

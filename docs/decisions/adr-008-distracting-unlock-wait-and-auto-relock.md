@@ -3,10 +3,10 @@ type: "Architecture Decision"
 title: "ADR-008: 60-Second Foreground Unlock Wait and Fail-Closed 1-Session Auto-Relock"
 description: "Replace 1-tap Distracting exit with a pure-core 60s foreground-only UnlockWait preserving normal screen timeout, plus persisted 1-session unlocks with fail-closed auto-relock."
 id: "ADR-008"
-status: "accepted"
+status: "superseded"
 date: "2026-12-22"
 supersedes: ""
-superseded_by: ""
+superseded_by: "ADR-010"
 tags: [architecture, decision, rust, dioxus, android, launcher, focus]
 generated: { by: "agent/thinker", at: "2026-12-22T04:30:00+08:00" }
 verified: { by: "human:sirius", at: "2026-12-22T04:41:00+08:00" }
