@@ -5,7 +5,7 @@
 - `AA-2`: Header `← Back` button (and Android `KEYCODE_BACK`) returns to `ActiveSessionView` (`Home` route).
 
 ## How to get to it (user POV)
-Start any focus session (`10m`–`7h`), scroll to the footer of `ActiveSessionView`, and tap `All Apps`. Tap any app to launch it, or tap `← Back` / press Android Back to return to the countdown.
+Start any focus session (`5m`–`7h`), scroll to the footer of `ActiveSessionView`, and tap `All Apps`. Tap any app to launch it, or tap `← Back` / press Android Back to return to the countdown.
 
 ## Driving it with `scripts/verify-device.sh`
 1. From `active-focus-session` (`TARGET: <PRESET>` visible):

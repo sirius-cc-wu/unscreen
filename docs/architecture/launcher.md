@@ -12,13 +12,8 @@ verified: { by: "human:sirius", at: "2026-12-29T23:37:00+08:00" }
 # Unscreen Minimalist Launcher Architecture
 
 Requirements: [Launcher Requirements](../requirements/launcher.md)  
-Conformance Record: [Launcher Conformance Record](../verification/conformance-launcher.md)
-
-## Pending ADR Supersessions
-
-- **`ADR-008` (D1, D2, I1):** Staged `30s`/`60s` foreground `UnlockWait` replaces the uniform `60s` gate (`UnlockResolution::TemporaryOneSession` unlocks after `30s` elapsed / `<= 30s` remaining; `UnlockResolution::PermanentNormal` still requires `60s` elapsed / `0s` remaining), and `PolicyPickerDialog` backed by `ActiveOverlay` replaces linear `next_app_policy()` cycling for non-`Distracting` apps.
-- **`ADR-006` (D2):** Direct selection via `PolicyPickerDialog` supersedes the deterministic `Normal -> Work -> Occasional -> Distracting` tap ring in `ManageAppsView` (preserving the 4-tier `AppPolicy` enum and `#[serde(alias = "Pinned")]` migration).
-- **Superseding ADR:** Author `docs/decisions/adr-010-staged-unlock-wait-and-policy-picker.md` superseding `ADR-008` (and referencing `ADR-006` D2, which `ADR-008` previously amended) via pure supersession once the implementation is verified.
+Conformance Record: [Launcher Conformance Record](../verification/conformance-launcher.md)  
+Decision Rationale: [ADR-010: Staged 30s/60s Unlock Wait and `ActiveOverlay` Policy Picker](../decisions/adr-010-staged-unlock-wait-and-policy-picker.md)
 
 ---
 
