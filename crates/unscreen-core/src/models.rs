@@ -240,14 +240,37 @@ pub enum AppPolicy {
     Distracting,
 }
 
-/// Mandatory foreground wait duration before leaving `AppPolicy::Distracting`.
+/// Foreground wait duration required for a temporary single-session unlock.
+pub const TEMPORARY_UNLOCK_WAIT_SECS: u32 = 30;
+
+/// Full mandatory foreground wait duration before permanently marking an app `Normal`.
 pub const UNLOCK_WAIT_SECS: u32 = 60;
 
-/// User-selected outcome upon completing the 60-second foreground unlock wait.
+/// User-selected outcome during or upon completing the staged foreground unlock wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnlockResolution {
     TemporaryOneSession,
     PermanentNormal,
+}
+
+impl UnlockResolution {
+    /// Returns the required continuous foreground wait duration in seconds for this resolution.
+    pub const fn required_wait_secs(self) -> u32 {
+        match self {
+            Self::TemporaryOneSession => TEMPORARY_UNLOCK_WAIT_SECS,
+            Self::PermanentNormal => UNLOCK_WAIT_SECS,
+        }
+    }
+
+    /// Returns the remaining countdown seconds threshold at which this resolution becomes ready.
+    pub const fn ready_at_remaining_secs(self) -> u32 {
+        UNLOCK_WAIT_SECS.saturating_sub(self.required_wait_secs())
+    }
+
+    /// Returns whether this resolution is unlocked at the given remaining countdown seconds.
+    pub const fn is_ready_at_remaining(self, remaining_secs: u32) -> bool {
+        remaining_secs <= self.ready_at_remaining_secs()
+    }
 }
 
 /// Monotonic foreground-only countdown value object for unlocking a `Distracting` app.
@@ -287,9 +310,9 @@ impl UnlockWait {
         self.last_known_remaining_secs
     }
 
-    /// Returns whether the wait countdown has reached zero seconds.
-    pub fn is_ready(&self) -> bool {
-        self.last_known_remaining_secs == 0
+    /// Returns whether the wait countdown satisfies the staged threshold for `resolution`.
+    pub fn is_ready_for(&self, resolution: UnlockResolution) -> bool {
+        resolution.is_ready_at_remaining(self.last_known_remaining_secs)
     }
 }
 

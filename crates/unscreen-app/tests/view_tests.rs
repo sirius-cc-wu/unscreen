@@ -3,9 +3,9 @@ use dioxus::dioxus_core::{
     WriteMutations,
 };
 use dioxus::prelude::*;
-use unscreen_app::views::manage_apps_view::next_app_policy;
 use unscreen_app::{
-    ActiveSessionView, FrictionDialog, ManageAppsView, PresetPickerView, UnlockWaitDialog,
+    ActiveSessionView, FrictionDialog, ManageAppsView, PolicyPickerDialog, PresetPickerView,
+    UnlockWaitDialog,
 };
 use unscreen_core::{AppPolicy, DurationPreset, InstalledApp, UnlockWait};
 
@@ -387,21 +387,7 @@ fn test_friction_dialog_multi_hour_and_sub_hour_formatting() {
 }
 
 #[test]
-fn test_manage_apps_policy_cycle_order() {
-    assert_eq!(next_app_policy(AppPolicy::Normal), AppPolicy::Work);
-    assert_eq!(next_app_policy(AppPolicy::Work), AppPolicy::Occasional);
-    assert_eq!(
-        next_app_policy(AppPolicy::Occasional),
-        AppPolicy::Distracting
-    );
-    assert_eq!(
-        next_app_policy(AppPolicy::Distracting),
-        AppPolicy::Distracting
-    );
-}
-
-#[test]
-fn test_manage_apps_view_status_labels_and_modal() {
+fn test_manage_apps_view_status_labels_and_modals() {
     fn manage_view_with_statuses() -> Element {
         let apps = vec![
             (
@@ -424,8 +410,11 @@ fn test_manage_apps_view_status_labels_and_modal() {
             ManageAppsView {
                 apps: apps,
                 active_unlock_wait: None,
-                unlock_wait_error: None,
+                active_policy_picker: None,
+                modal_error: None,
                 on_tap_app: move |_| {},
+                on_select_policy: move |_| {},
+                on_cancel_policy_picker: move |_| {},
                 on_cancel_unlock_wait: move |_| {},
                 on_confirm_unlock_one_session: move |_| {},
                 on_confirm_mark_normal: move |_| {},
@@ -436,9 +425,7 @@ fn test_manage_apps_view_status_labels_and_modal() {
 
     let rendered = collect_rendered_text(manage_view_with_statuses);
     assert!(rendered.contains_exact("Manage Apps"));
-    assert!(rendered.contains_exact(
-        "Tap to cycle: Normal -> Work -> Occasional -> Distracting (tap Distracting to unlock)"
-    ));
+    assert!(rendered.contains_exact("Tap an app to choose its policy (tap Distracting to unlock)"));
     assert!(rendered.contains_exact("Camera"));
     assert!(rendered.contains_exact("Work"));
     assert!(rendered.contains_exact("Reddit"));
@@ -449,15 +436,18 @@ fn test_manage_apps_view_status_labels_and_modal() {
     assert!(!rendered.has_tag("img"));
     assert!(!rendered.has_tag("svg"));
 
-    fn manage_view_with_modal() -> Element {
+    fn manage_view_with_unlock_wait_modal() -> Element {
         let youtube = sample_app("com.example.youtube", "Main", "YouTube");
         let wait = UnlockWait::start(youtube.clone(), 1000);
         rsx! {
             ManageAppsView {
                 apps: vec![(youtube, AppPolicy::Distracting, false)],
                 active_unlock_wait: Some(wait),
-                unlock_wait_error: Some("Storage write failed".to_string()),
+                active_policy_picker: None,
+                modal_error: Some("Storage write failed".to_string()),
                 on_tap_app: move |_| {},
+                on_select_policy: move |_| {},
+                on_cancel_policy_picker: move |_| {},
                 on_cancel_unlock_wait: move |_| {},
                 on_confirm_unlock_one_session: move |_| {},
                 on_confirm_mark_normal: move |_| {},
@@ -466,13 +456,44 @@ fn test_manage_apps_view_status_labels_and_modal() {
         }
     }
 
-    let modal = collect_rendered_text(manage_view_with_modal);
+    let modal = collect_rendered_text(manage_view_with_unlock_wait_modal);
     assert!(modal.contains_exact("YouTube"));
     assert!(modal.contains_exact("60s"));
     assert!(modal.contains_exact("Storage write failed"));
     assert!(modal.contains_exact("Unlock for 1 Session"));
     assert!(modal.contains_exact("Mark as Normal"));
     assert!(modal.contains_exact("Cancel"));
+
+    fn manage_view_with_policy_picker() -> Element {
+        let maps = sample_app("com.example.maps", "Main", "Maps");
+        rsx! {
+            ManageAppsView {
+                apps: vec![(maps.clone(), AppPolicy::Occasional, false)],
+                active_unlock_wait: None,
+                active_policy_picker: Some((maps, AppPolicy::Occasional)),
+                modal_error: Some("Picker save failed".to_string()),
+                on_tap_app: move |_| {},
+                on_select_policy: move |_| {},
+                on_cancel_policy_picker: move |_| {},
+                on_cancel_unlock_wait: move |_| {},
+                on_confirm_unlock_one_session: move |_| {},
+                on_confirm_mark_normal: move |_| {},
+                on_back: move |_| {},
+            }
+        }
+    }
+
+    let picker = collect_rendered_text(manage_view_with_policy_picker);
+    assert!(picker.contains_exact("Maps"));
+    assert!(picker.contains_exact("Picker save failed"));
+    assert!(picker.contains_exact("Work"));
+    assert!(picker.contains_exact("Occasional"));
+    assert!(picker.contains_exact("Normal"));
+    assert!(picker.contains_exact("Distracting"));
+    assert!(picker.contains_exact("Cancel"));
+    assert!(!picker.contains_exact("Unlock for 1 Session"));
+    assert!(!picker.has_tag("img"));
+    assert!(!picker.has_tag("svg"));
 }
 
 #[derive(Default)]
@@ -593,6 +614,19 @@ fn test_unlock_wait_dialog_countdown_disabled_state_and_styling() {
         }
     }
 
+    fn dialog_one_session_ready() -> Element {
+        rsx! {
+            UnlockWaitDialog {
+                app_label: "YouTube".to_string(),
+                remaining_secs: 30,
+                error_message: None,
+                on_cancel: move |_| {},
+                on_unlock_one_session: move |_| {},
+                on_mark_normal: move |_| {},
+            }
+        }
+    }
+
     fn dialog_ready() -> Element {
         rsx! {
             UnlockWaitDialog {
@@ -611,10 +645,40 @@ fn test_unlock_wait_dialog_countdown_disabled_state_and_styling() {
     waiting_dom.rebuild(&mut waiting);
     assert!(waiting.texts.iter().any(|t| t == "YouTube"));
     assert!(waiting.texts.iter().any(|t| t == "45s"));
+    assert!(waiting
+        .texts
+        .iter()
+        .any(|t| t == "Wait in the foreground: 30s for 1 session, 60s for Normal."));
     assert!(waiting.styles.iter().any(|s| s.contains("#121212")));
     assert_eq!(waiting.is_disabled("Cancel"), Some(false));
     let waiting_disabled_count = waiting.buttons.iter().filter(|(_, d)| *d).count();
     assert_eq!(waiting_disabled_count, 2);
+
+    let mut staged_dom = VirtualDom::new(dialog_one_session_ready);
+    let mut staged = ButtonCollector::default();
+    staged_dom.rebuild(&mut staged);
+    assert!(staged.texts.iter().any(|t| t == "30s"));
+    assert!(staged
+        .texts
+        .iter()
+        .any(|t| t == "Wait in the foreground: 30s for 1 session, 60s for Normal."));
+    assert_eq!(staged.is_disabled("Cancel"), Some(false));
+    let staged_disabled_flags: Vec<bool> = staged
+        .buttons
+        .iter()
+        .filter(|(label, _)| label.starts_with("id:"))
+        .map(|(_, disabled)| *disabled)
+        .collect();
+    assert_eq!(staged_disabled_flags, vec![false, true]);
+    assert_eq!(staged.buttons.iter().filter(|(_, d)| *d).count(), 1);
+    assert!(staged
+        .styles
+        .iter()
+        .any(|s| s.contains("background-color: #ffffff; color: #000000;")));
+    assert!(staged
+        .styles
+        .iter()
+        .any(|s| s.contains("cursor: not-allowed;")));
 
     let mut ready_dom = VirtualDom::new(dialog_ready);
     let mut ready = ButtonCollector::default();
@@ -624,4 +688,32 @@ fn test_unlock_wait_dialog_countdown_disabled_state_and_styling() {
     assert!(ready.styles.iter().any(|s| s.contains("#e57373")));
     let ready_disabled_count = ready.buttons.iter().filter(|(_, d)| *d).count();
     assert_eq!(ready_disabled_count, 0);
+}
+
+#[test]
+fn test_policy_picker_dialog_rendering_and_zero_media() {
+    fn dialog() -> Element {
+        rsx! {
+            PolicyPickerDialog {
+                app_label: "Maps".to_string(),
+                current_policy: AppPolicy::Occasional,
+                error_message: Some("Disk full".to_string()),
+                on_select_policy: move |_| {},
+                on_cancel: move |_| {},
+            }
+        }
+    }
+
+    let rendered = collect_rendered_text(dialog);
+    assert!(rendered.contains_exact("Maps"));
+    assert!(rendered.contains_exact("Disk full"));
+    assert!(rendered.contains_exact("Work"));
+    assert!(rendered.contains_exact("Occasional"));
+    assert!(rendered.contains_exact("Normal"));
+    assert!(rendered.contains_exact("Distracting"));
+    assert!(rendered.contains_exact("Cancel"));
+    assert!(rendered.has_style_substring("#121212"));
+    assert!(rendered.has_style_substring("#e57373"));
+    assert!(!rendered.has_tag("img"));
+    assert!(!rendered.has_tag("svg"));
 }

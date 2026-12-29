@@ -1,19 +1,8 @@
 //! Text-only policy management view for classifying apps and managing `Distracting` unlock waits.
 
-use crate::components::UnlockWaitDialog;
+use crate::components::{PolicyPickerDialog, UnlockWaitDialog};
 use dioxus::prelude::*;
 use unscreen_core::{AppPolicy, InstalledApp, UnlockWait};
-
-/// Cycles non-`Distracting` app policies: `Normal -> Work -> Occasional -> Distracting`.
-/// `Distracting` stays locked until completed through the foreground unlock wait modal.
-pub fn next_app_policy(policy: AppPolicy) -> AppPolicy {
-    match policy {
-        AppPolicy::Normal => AppPolicy::Work,
-        AppPolicy::Work => AppPolicy::Occasional,
-        AppPolicy::Occasional => AppPolicy::Distracting,
-        AppPolicy::Distracting => AppPolicy::Distracting,
-    }
-}
 
 fn policy_label(policy: AppPolicy, is_temporarily_unlocked: bool) -> (&'static str, &'static str) {
     match policy {
@@ -29,8 +18,11 @@ fn policy_label(policy: AppPolicy, is_temporarily_unlocked: bool) -> (&'static s
 pub fn ManageAppsView(
     apps: Vec<(InstalledApp, AppPolicy, bool)>,
     active_unlock_wait: Option<UnlockWait>,
-    unlock_wait_error: Option<String>,
+    active_policy_picker: Option<(InstalledApp, AppPolicy)>,
+    modal_error: Option<String>,
     on_tap_app: EventHandler<InstalledApp>,
+    on_select_policy: EventHandler<AppPolicy>,
+    on_cancel_policy_picker: EventHandler<()>,
     on_cancel_unlock_wait: EventHandler<()>,
     on_confirm_unlock_one_session: EventHandler<()>,
     on_confirm_mark_normal: EventHandler<()>,
@@ -56,7 +48,7 @@ pub fn ManageAppsView(
 
             p {
                 style: "font-size: 0.8rem; color: #666666; margin: 0 0 16px 0;",
-                "Tap to cycle: Normal -> Work -> Occasional -> Distracting (tap Distracting to unlock)"
+                "Tap an app to choose its policy (tap Distracting to unlock)"
             }
 
             div {
@@ -93,7 +85,15 @@ pub fn ManageAppsView(
                 }
             }
 
-            if let Some(wait) = active_unlock_wait {
+            if let Some((app, current_policy)) = active_policy_picker {
+                PolicyPickerDialog {
+                    app_label: app.label,
+                    current_policy: current_policy,
+                    error_message: modal_error,
+                    on_select_policy: move |policy| on_select_policy.call(policy),
+                    on_cancel: move |_| on_cancel_policy_picker.call(()),
+                }
+            } else if let Some(wait) = active_unlock_wait {
                 {
                     let remaining_secs = wait.remaining_secs();
                     let app_label = wait.app.label;
@@ -101,7 +101,7 @@ pub fn ManageAppsView(
                         UnlockWaitDialog {
                             app_label: app_label,
                             remaining_secs: remaining_secs,
-                            error_message: unlock_wait_error,
+                            error_message: modal_error,
                             on_cancel: move |_| on_cancel_unlock_wait.call(()),
                             on_unlock_one_session: move |_| on_confirm_unlock_one_session.call(()),
                             on_mark_normal: move |_| on_confirm_mark_normal.call(()),

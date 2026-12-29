@@ -8,10 +8,10 @@ pub mod coordinator;
 pub mod platform;
 pub mod views;
 
-pub use components::{FrictionDialog, UnlockWaitDialog};
+pub use components::{FrictionDialog, PolicyPickerDialog, UnlockWaitDialog};
 pub use coordinator::{
-    reconcile_nav_wakeup, refresh_installed_apps_if_changed, CoordinatorError, NavCoordinatorHost,
-    SessionCoordinator, SortedInstalledApps, ViewRoute, VisibleApps,
+    reconcile_nav_wakeup, refresh_installed_apps_if_changed, ActiveOverlay, CoordinatorError,
+    NavCoordinatorHost, SessionCoordinator, SortedInstalledApps, ViewRoute, VisibleApps,
 };
 pub use platform::DesktopMockPlatform;
 pub use views::{
@@ -38,6 +38,21 @@ impl NavCoordinatorHost for Signal<SessionCoordinator> {
 
     fn write_coord<R>(&mut self, f: impl FnOnce(&mut SessionCoordinator) -> R) -> R {
         f(&mut self.write())
+    }
+}
+
+fn overlay_identity(overlay: Option<&ActiveOverlay>) -> Option<(u8, String, String)> {
+    match overlay {
+        None => None,
+        Some(ActiveOverlay::FrictionDialog) => Some((0, String::new(), String::new())),
+        Some(ActiveOverlay::UnlockWait(wait)) => Some((
+            1,
+            wait.app.package_name.clone(),
+            wait.app.activity_name.clone(),
+        )),
+        Some(ActiveOverlay::PolicyPicker(app)) => {
+            Some((2, app.package_name.clone(), app.activity_name.clone()))
+        }
     }
 }
 
@@ -121,13 +136,18 @@ pub fn App() -> Element {
         coord
     });
 
-    let mut unlock_wait_error = use_signal(|| None::<String>);
+    let mut modal_error = use_signal(|| None::<String>);
+    let mut last_overlay_id = use_signal(|| None::<(u8, String, String)>);
 
     use_context_provider(|| coordinator);
 
     use_effect(move || {
-        if coordinator.read().active_unlock_wait().is_none() && unlock_wait_error.peek().is_some() {
-            unlock_wait_error.set(None);
+        let current_id = overlay_identity(coordinator.read().active_overlay());
+        if *last_overlay_id.peek() != current_id {
+            last_overlay_id.set(current_id);
+            if modal_error.peek().is_some() {
+                modal_error.set(None);
+            }
         }
     });
 
@@ -237,15 +257,23 @@ pub fn App() -> Element {
                     })
                     .collect();
                 let active_unlock_wait = coord_read.active_unlock_wait().cloned();
-                let dialog_error = active_unlock_wait
-                    .as_ref()
-                    .and_then(|_| unlock_wait_error());
+                let active_policy_picker = coord_read.active_policy_picker().cloned().map(|app| {
+                    let policy = coord_read.app_policy(&app.package_name);
+                    (app, policy)
+                });
+                let dialog_error = if active_unlock_wait.is_some() || active_policy_picker.is_some()
+                {
+                    modal_error()
+                } else {
+                    None
+                };
                 drop(coord_read);
                 rsx! {
                     ManageAppsView {
                         apps: apps,
                         active_unlock_wait: active_unlock_wait,
-                        unlock_wait_error: dialog_error,
+                        active_policy_picker: active_policy_picker,
+                        modal_error: dialog_error,
                         on_tap_app: move |app: InstalledApp| {
                             let (current, is_temporarily_unlocked) = {
                                 let coord = coordinator.peek();
@@ -256,22 +284,38 @@ pub fn App() -> Element {
                             };
                             if current == AppPolicy::Distracting {
                                 if is_temporarily_unlocked {
-                                    let _ = coordinator
+                                    if let Err(err) = coordinator
                                         .write()
-                                        .revoke_temporary_unlock(&app.package_name);
+                                        .revoke_temporary_unlock(&app.package_name)
+                                    {
+                                        coordinator::log_unexpected_coordinator_error(
+                                            "revoke_temporary_unlock failed",
+                                            &err,
+                                        );
+                                    }
                                 } else {
-                                    unlock_wait_error.set(None);
+                                    modal_error.set(None);
                                     let _ = coordinator
                                         .write()
                                         .begin_unlock_wait(app, current_epoch_secs());
                                 }
                             } else {
-                                let next = views::manage_apps_view::next_app_policy(current);
-                                let _ = coordinator.write().set_app_policy(&app.package_name, next);
+                                modal_error.set(None);
+                                let _ = coordinator.write().open_policy_picker(app);
                             }
                         },
+                        on_select_policy: move |policy: AppPolicy| {
+                            match coordinator.write().select_policy_from_picker(policy) {
+                                Ok(()) => modal_error.set(None),
+                                Err(err) => modal_error.set(Some(err.to_string())),
+                            }
+                        },
+                        on_cancel_policy_picker: move |_| {
+                            modal_error.set(None);
+                            coordinator.write().dismiss_policy_picker();
+                        },
                         on_cancel_unlock_wait: move |_| {
-                            unlock_wait_error.set(None);
+                            modal_error.set(None);
                             coordinator.write().cancel_unlock_wait();
                         },
                         on_confirm_unlock_one_session: move |_| {
@@ -279,8 +323,8 @@ pub fn App() -> Element {
                                 .write()
                                 .confirm_unlock_wait(UnlockResolution::TemporaryOneSession)
                             {
-                                Ok(()) => unlock_wait_error.set(None),
-                                Err(err) => unlock_wait_error.set(Some(err.to_string())),
+                                Ok(()) => modal_error.set(None),
+                                Err(err) => modal_error.set(Some(err.to_string())),
                             }
                         },
                         on_confirm_mark_normal: move |_| {
@@ -288,12 +332,12 @@ pub fn App() -> Element {
                                 .write()
                                 .confirm_unlock_wait(UnlockResolution::PermanentNormal)
                             {
-                                Ok(()) => unlock_wait_error.set(None),
-                                Err(err) => unlock_wait_error.set(Some(err.to_string())),
+                                Ok(()) => modal_error.set(None),
+                                Err(err) => modal_error.set(Some(err.to_string())),
                             }
                         },
                         on_back: move |_| {
-                            unlock_wait_error.set(None);
+                            modal_error.set(None);
                             let _ = coordinator.write().navigate_to(ViewRoute::Home);
                         },
                     }

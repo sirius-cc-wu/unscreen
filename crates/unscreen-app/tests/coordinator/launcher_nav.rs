@@ -1,5 +1,5 @@
-use crate::harness::{assert_nav_predicates, sample_app, CoordinatorTestHarness};
-use unscreen_app::coordinator::{CoordinatorError, ViewRoute, VisibleApps};
+use crate::harness::{assert_nav_predicates, sample_app, CoordinatorTestHarness, SimpleHost};
+use unscreen_app::coordinator::{ActiveOverlay, CoordinatorError, ViewRoute, VisibleApps};
 use unscreen_core::{
     AppPolicy, LauncherConfig, LauncherNavEvent, PlatformError, SessionRestoreResult,
 };
@@ -262,7 +262,6 @@ fn navigation_and_lifecycle_reconciliation() {
     h.coord
         .navigate_to(ViewRoute::History)
         .expect("nav history");
-    h.coord.set_friction_dialog_open(true);
     h.coord.set_occasional_drawer_open(true);
     h.coord.on_home_pressed();
     assert!(!h.coord.friction_dialog_open());
@@ -270,6 +269,10 @@ fn navigation_and_lifecycle_reconciliation() {
     assert_eq!(h.coord.current_route(), ViewRoute::Home);
 
     let first = h.start_any_session(1_000_000);
+    h.coord.set_friction_dialog_open(true);
+    assert!(h.coord.friction_dialog_open());
+    h.coord.on_home_pressed();
+    assert!(!h.coord.friction_dialog_open());
     h.coord
         .navigate_to(ViewRoute::AllApps)
         .expect("nav all apps");
@@ -331,8 +334,8 @@ fn should_apply_nav_event_noop_and_active_transitions() {
     h.coord.dismiss_completion().expect("dismiss");
 
     h.coord.set_friction_dialog_open(true);
-    assert_nav_predicates(&h.coord, [true, true, false, false]);
-    h.coord.set_friction_dialog_open(false);
+    assert!(!h.coord.friction_dialog_open());
+    assert_nav_predicates(&h.coord, [false, false, false, false]);
 
     for route in [ViewRoute::ManageApps, ViewRoute::History] {
         h.coord.navigate_to(route).expect("nav idle subroute");
@@ -341,6 +344,11 @@ fn should_apply_nav_event_noop_and_active_transitions() {
     h.coord.navigate_to(ViewRoute::Home).expect("return home");
 
     h.start_any_session(2_000_000);
+    h.coord.set_friction_dialog_open(true);
+    assert!(h.coord.friction_dialog_open());
+    assert_nav_predicates(&h.coord, [true, true, false, false]);
+    h.coord.set_friction_dialog_open(false);
+    assert!(!h.coord.friction_dialog_open());
     for route in [ViewRoute::AllApps, ViewRoute::History] {
         h.coord.navigate_to(route).expect("nav active subroute");
         assert_nav_predicates(&h.coord, [true, true, false, false]);
@@ -430,4 +438,258 @@ fn occasional_drawer_auto_collapse_and_nav_events() {
         .navigate_to(ViewRoute::AllApps)
         .expect("navigate to AllApps");
     assert!(!h.coord.occasional_drawer_open());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OverlayKind {
+    FrictionDialog,
+    UnlockWait,
+    PolicyPicker,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DismissalTrigger {
+    Back,
+    Home,
+    Pause,
+    Resume,
+    NavigateHistory,
+    RestoreIdle,
+}
+
+/// Table-driven matrix verifying dismissal/preservation rules for every `ActiveOverlay` variant
+/// and confirming `set_friction_dialog_open(true)` never opens while idle or overwrites another modal.
+#[test]
+fn active_overlay_dismissal_matrix_and_friction_guard() {
+    let maps = sample_app("com.example.maps", "Main", "Maps");
+    let youtube = sample_app("com.youtube", "Main", "YouTube");
+
+    let cases = [
+        (
+            OverlayKind::FrictionDialog,
+            DismissalTrigger::Back,
+            false,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::FrictionDialog,
+            DismissalTrigger::Home,
+            false,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::FrictionDialog,
+            DismissalTrigger::Pause,
+            true,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::FrictionDialog,
+            DismissalTrigger::Resume,
+            true,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::FrictionDialog,
+            DismissalTrigger::NavigateHistory,
+            true,
+            ViewRoute::History,
+        ),
+        (
+            OverlayKind::FrictionDialog,
+            DismissalTrigger::RestoreIdle,
+            false,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::UnlockWait,
+            DismissalTrigger::Back,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::UnlockWait,
+            DismissalTrigger::Home,
+            false,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::UnlockWait,
+            DismissalTrigger::Pause,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::UnlockWait,
+            DismissalTrigger::Resume,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::UnlockWait,
+            DismissalTrigger::NavigateHistory,
+            false,
+            ViewRoute::History,
+        ),
+        (
+            OverlayKind::UnlockWait,
+            DismissalTrigger::RestoreIdle,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::PolicyPicker,
+            DismissalTrigger::Back,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::PolicyPicker,
+            DismissalTrigger::Home,
+            false,
+            ViewRoute::Home,
+        ),
+        (
+            OverlayKind::PolicyPicker,
+            DismissalTrigger::Pause,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::PolicyPicker,
+            DismissalTrigger::Resume,
+            false,
+            ViewRoute::ManageApps,
+        ),
+        (
+            OverlayKind::PolicyPicker,
+            DismissalTrigger::NavigateHistory,
+            false,
+            ViewRoute::History,
+        ),
+        (
+            OverlayKind::PolicyPicker,
+            DismissalTrigger::RestoreIdle,
+            false,
+            ViewRoute::ManageApps,
+        ),
+    ];
+
+    for (kind, trigger, expect_present, expect_route) in cases {
+        let mut h = CoordinatorTestHarness::new();
+        h.coord
+            .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
+            .expect("youtube distracting");
+
+        match kind {
+            OverlayKind::FrictionDialog => {
+                if !matches!(trigger, DismissalTrigger::RestoreIdle) {
+                    h.start_any_session(1_000_000);
+                    h.coord.set_friction_dialog_open(true);
+                    assert!(matches!(
+                        h.coord.active_overlay(),
+                        Some(ActiveOverlay::FrictionDialog)
+                    ));
+                    assert_nav_predicates(&h.coord, [true, true, false, false]);
+                } else {
+                    h.start_any_session(1_000_000);
+                    h.coord.set_friction_dialog_open(true);
+                    h.store
+                        .clear_active()
+                        .expect("clear active snapshot for idle restore");
+                }
+            }
+            OverlayKind::UnlockWait => {
+                h.coord
+                    .navigate_to(ViewRoute::ManageApps)
+                    .expect("nav manage apps");
+                h.coord
+                    .begin_unlock_wait(youtube.clone(), 1000)
+                    .expect("begin wait");
+                h.coord.set_friction_dialog_open(true);
+                assert!(matches!(
+                    h.coord.active_overlay(),
+                    Some(ActiveOverlay::UnlockWait(_))
+                ));
+                assert_nav_predicates(&h.coord, [true, true, true, true]);
+            }
+            OverlayKind::PolicyPicker => {
+                h.coord
+                    .navigate_to(ViewRoute::ManageApps)
+                    .expect("nav manage apps");
+                h.coord
+                    .open_policy_picker(maps.clone())
+                    .expect("open policy picker");
+                h.coord.set_friction_dialog_open(true);
+                assert!(matches!(
+                    h.coord.active_overlay(),
+                    Some(ActiveOverlay::PolicyPicker(_))
+                ));
+                assert_nav_predicates(&h.coord, [true, true, true, true]);
+            }
+        }
+
+        match trigger {
+            DismissalTrigger::Back => h.coord.on_back_pressed(),
+            DismissalTrigger::Home => h.coord.on_home_pressed(),
+            DismissalTrigger::Pause => h.coord.on_pause_lifecycle(),
+            DismissalTrigger::Resume => {
+                h.platform.push_nav_event(LauncherNavEvent::Resume);
+                let mut host = SimpleHost {
+                    coord: h.coord.clone(),
+                };
+                unscreen_app::reconcile_nav_wakeup(&mut host, 1010);
+                h.coord = host.coord;
+            }
+            DismissalTrigger::NavigateHistory => {
+                h.coord
+                    .navigate_to(ViewRoute::History)
+                    .expect("navigate history");
+            }
+            DismissalTrigger::RestoreIdle => {
+                assert_eq!(
+                    h.coord.restore_on_launch(1010).expect("restore idle"),
+                    SessionRestoreResult::Idle
+                );
+            }
+        }
+
+        assert_eq!(
+            h.coord.active_overlay().is_some(),
+            expect_present,
+            "overlay mismatch for ({kind:?}, {trigger:?})"
+        );
+        assert_eq!(
+            h.coord.current_route(),
+            expect_route,
+            "route mismatch for ({kind:?}, {trigger:?})"
+        );
+    }
+
+    let mut h = CoordinatorTestHarness::new();
+    h.coord.set_friction_dialog_open(true);
+    assert!(h.coord.active_overlay().is_none());
+
+    h.coord
+        .set_app_policy(&youtube.package_name, AppPolicy::Distracting)
+        .expect("youtube distracting");
+    h.coord
+        .open_policy_picker(maps)
+        .expect("open policy picker");
+    h.coord.set_friction_dialog_open(false);
+    assert!(h.coord.active_policy_picker().is_some());
+    h.coord.cancel_unlock_wait();
+    assert!(h.coord.active_policy_picker().is_some());
+    h.coord.dismiss_policy_picker();
+    assert!(h.coord.active_overlay().is_none());
+
+    h.coord
+        .begin_unlock_wait(youtube, 1000)
+        .expect("begin wait");
+    h.coord.set_friction_dialog_open(false);
+    assert!(h.coord.active_unlock_wait().is_some());
+    h.coord.dismiss_policy_picker();
+    assert!(h.coord.active_unlock_wait().is_some());
+    h.coord.cancel_unlock_wait();
+    assert!(h.coord.active_overlay().is_none());
 }

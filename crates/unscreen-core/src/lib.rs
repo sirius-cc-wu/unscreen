@@ -18,7 +18,8 @@ pub use math::{format_countdown, format_remaining_duration};
 pub use models::{
     sort_installed_apps, AppPolicy, CompletionAlarmMode, DailySummary, DurationPreset,
     FocusSession, InstalledApp, LauncherConfig, SessionId, SessionLog, SessionRestoreResult,
-    SessionState, SessionTickResult, UnlockResolution, UnlockWait, UNLOCK_WAIT_SECS,
+    SessionState, SessionTickResult, UnlockResolution, UnlockWait, TEMPORARY_UNLOCK_WAIT_SECS,
+    UNLOCK_WAIT_SECS,
 };
 pub use ports::{
     enqueue_nav_event, requeue_nav_event, LauncherNavEvent, MockPlatformServices, PlatformError,

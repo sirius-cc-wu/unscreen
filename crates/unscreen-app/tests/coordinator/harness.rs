@@ -108,7 +108,9 @@ impl CoordinatorTestHarness {
         self.coord
             .begin_unlock_wait(app.clone(), start_secs)
             .expect("begin unlock wait");
-        self.coord.tick(start_secs + 60).expect("advance to zero");
+        self.coord
+            .tick(start_secs + 30)
+            .expect("advance to temporary unlock threshold");
         self.coord
             .confirm_unlock_wait(UnlockResolution::TemporaryOneSession)
             .expect("confirm temporary unlock");

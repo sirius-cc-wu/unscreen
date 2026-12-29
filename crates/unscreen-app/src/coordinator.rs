@@ -37,6 +37,14 @@ pub struct VisibleApps {
     pub all_apps: Vec<InstalledApp>,
 }
 
+/// Mutually exclusive modal overlay managed by `SessionCoordinator`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveOverlay {
+    FrictionDialog,
+    UnlockWait(UnlockWait),
+    PolicyPicker(InstalledApp),
+}
+
 /// Errors encountered by the session coordinator.
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinatorError {
@@ -58,6 +66,8 @@ pub enum CoordinatorError {
     UnlockWaitNotAllowed,
     #[error("Unlock wait is not active or has not finished counting down")]
     UnlockWaitNotReady,
+    #[error("Policy picker is not allowed for the requested app or state")]
+    PolicyPickerNotAllowed,
 }
 
 /// Runtime coordinator managing focus session lifecycle, persistence, and platform services.
@@ -70,9 +80,8 @@ pub struct SessionCoordinator {
     installed_apps: Vec<InstalledApp>,
     launcher_config: LauncherConfig,
     current_route: ViewRoute,
-    friction_dialog_open: bool,
     occasional_drawer_open: bool,
-    active_unlock_wait: Option<UnlockWait>,
+    active_overlay: Option<ActiveOverlay>,
 }
 
 impl SessionCoordinator {
@@ -87,17 +96,31 @@ impl SessionCoordinator {
             installed_apps: Vec::new(),
             launcher_config,
             current_route: ViewRoute::Home,
-            friction_dialog_open: false,
             occasional_drawer_open: false,
-            active_unlock_wait: None,
+            active_overlay: None,
         }
+    }
+
+    fn clear_manage_apps_overlay(&mut self) {
+        if matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_))
+        ) {
+            self.active_overlay = None;
+        }
+    }
+
+    fn has_manage_apps_overlay(&self) -> bool {
+        matches!(
+            self.active_overlay,
+            Some(ActiveOverlay::UnlockWait(_) | ActiveOverlay::PolicyPicker(_))
+        )
     }
 
     fn reset_navigation_state(&mut self) {
         self.current_route = ViewRoute::Home;
-        self.friction_dialog_open = false;
         self.occasional_drawer_open = false;
-        self.active_unlock_wait = None;
+        self.active_overlay = None;
     }
 
     fn relock_temporary_unlocks_if_any(&mut self) -> Result<(), CoordinatorError> {
@@ -209,7 +232,7 @@ impl SessionCoordinator {
         }
 
         let Some(session) = self.active_session.as_ref() else {
-            if let Some(wait) = self.active_unlock_wait.as_mut() {
+            if let Some(ActiveOverlay::UnlockWait(wait)) = self.active_overlay.as_mut() {
                 let _ = wait.evaluate_tick(current_epoch_secs);
             }
             return Ok(None);
@@ -275,7 +298,7 @@ impl SessionCoordinator {
         let snapshot = match self.store.load_active()? {
             Some(s) => s,
             None => {
-                self.active_unlock_wait = None;
+                self.active_overlay = None;
                 return Ok(SessionRestoreResult::Idle);
             }
         };
@@ -303,7 +326,7 @@ impl SessionCoordinator {
             }
             SessionRestoreResult::Idle => {
                 self.active_session = None;
-                self.active_unlock_wait = None;
+                self.active_overlay = None;
                 Ok(SessionRestoreResult::Idle)
             }
         }
@@ -374,9 +397,25 @@ impl SessionCoordinator {
         self.launcher_config.is_temporarily_unlocked(package_name)
     }
 
+    /// Returns the currently active mutually exclusive overlay, if any.
+    pub fn active_overlay(&self) -> Option<&ActiveOverlay> {
+        self.active_overlay.as_ref()
+    }
+
     /// Returns a reference to the active foreground unlock wait modal state, if any.
     pub fn active_unlock_wait(&self) -> Option<&UnlockWait> {
-        self.active_unlock_wait.as_ref()
+        match self.active_overlay.as_ref() {
+            Some(ActiveOverlay::UnlockWait(wait)) => Some(wait),
+            _ => None,
+        }
+    }
+
+    /// Returns a reference to the app whose policy picker modal is open, if any.
+    pub fn active_policy_picker(&self) -> Option<&InstalledApp> {
+        match self.active_overlay.as_ref() {
+            Some(ActiveOverlay::PolicyPicker(app)) => Some(app),
+            _ => None,
+        }
     }
 
     /// Returns a reference to the current launcher configuration.
@@ -386,12 +425,22 @@ impl SessionCoordinator {
 
     /// Returns whether the gentle friction confirmation modal is currently open.
     pub fn friction_dialog_open(&self) -> bool {
-        self.friction_dialog_open
+        matches!(self.active_overlay, Some(ActiveOverlay::FrictionDialog))
     }
 
-    /// Updates whether the gentle friction confirmation modal is open.
+    /// Opens `FrictionDialog` only while a focus session is active and no other overlay is open;
+    /// closes it only when `FrictionDialog` is currently active.
     pub fn set_friction_dialog_open(&mut self, open: bool) {
-        self.friction_dialog_open = open;
+        if open {
+            if self.active_session.is_some()
+                && (self.active_overlay.is_none()
+                    || matches!(self.active_overlay, Some(ActiveOverlay::FrictionDialog)))
+            {
+                self.active_overlay = Some(ActiveOverlay::FrictionDialog);
+            }
+        } else if matches!(self.active_overlay, Some(ActiveOverlay::FrictionDialog)) {
+            self.active_overlay = None;
+        }
     }
 
     /// Returns whether the collapsible Occasional apps drawer is currently expanded.
@@ -419,21 +468,19 @@ impl SessionCoordinator {
         match event {
             LauncherNavEvent::Home => {
                 self.current_route != ViewRoute::Home
-                    || self.friction_dialog_open
                     || self.occasional_drawer_open
-                    || self.active_unlock_wait.is_some()
+                    || self.active_overlay.is_some()
             }
             LauncherNavEvent::Back => {
-                self.active_unlock_wait.is_some()
-                    || self.friction_dialog_open
+                self.active_overlay.is_some()
                     || self.completed_session.is_some()
                     || self.current_route != ViewRoute::Home
                     || self.occasional_drawer_open
             }
             LauncherNavEvent::Pause => {
-                self.occasional_drawer_open || self.active_unlock_wait.is_some()
+                self.occasional_drawer_open || self.has_manage_apps_overlay()
             }
-            LauncherNavEvent::Resume => self.active_unlock_wait.is_some(),
+            LauncherNavEvent::Resume => self.has_manage_apps_overlay(),
         }
     }
 
@@ -451,7 +498,7 @@ impl SessionCoordinator {
                 }
             };
         }
-        if let Some(wait) = &self.active_unlock_wait {
+        if let Some(ActiveOverlay::UnlockWait(wait)) = &self.active_overlay {
             let mut sim = wait.clone();
             return sim.evaluate_tick(now_secs) != wait.last_known_remaining_secs;
         }
@@ -470,7 +517,7 @@ impl SessionCoordinator {
             self.occasional_drawer_open = false;
         }
         if route != ViewRoute::ManageApps {
-            self.active_unlock_wait = None;
+            self.clear_manage_apps_overlay();
         }
         self.current_route = route;
         Ok(())
@@ -576,14 +623,9 @@ impl SessionCoordinator {
         self.reset_navigation_state();
     }
 
-    /// OC-L7: Handles Android Back press across unlock wait, friction dialog, completion screen, and sub-views.
+    /// OC-L7: Handles Android Back press across any active overlay, completion screen, and sub-views.
     pub fn on_back_pressed(&mut self) {
-        if self.active_unlock_wait.is_some() {
-            self.active_unlock_wait = None;
-            return;
-        }
-        if self.friction_dialog_open {
-            self.friction_dialog_open = false;
+        if self.active_overlay.take().is_some() {
             return;
         }
         if self.completed_session.is_some() {
@@ -600,10 +642,48 @@ impl SessionCoordinator {
         }
     }
 
-    /// OC-L8: Handles activity `onPause` by collapsing the Occasional drawer and cancelling any active unlock wait.
+    /// OC-L8: Handles activity `onPause` by collapsing the Occasional drawer and clearing ManageApps overlays.
     pub fn on_pause_lifecycle(&mut self) {
         self.occasional_drawer_open = false;
-        self.active_unlock_wait = None;
+        self.clear_manage_apps_overlay();
+    }
+
+    /// OC-L10: Opens the direct policy picker modal for a non-`Distracting` app while idle.
+    pub fn open_policy_picker(&mut self, app: InstalledApp) -> Result<(), CoordinatorError> {
+        if app.package_name.trim().is_empty() {
+            return Err(CoordinatorError::InvalidPackageName);
+        }
+        if self.active_session.is_some() {
+            return Err(CoordinatorError::BlockedDuringFocus);
+        }
+        if self.active_overlay.is_some()
+            || self.launcher_config.policy_for(&app.package_name) == AppPolicy::Distracting
+        {
+            return Err(CoordinatorError::PolicyPickerNotAllowed);
+        }
+        self.active_overlay = Some(ActiveOverlay::PolicyPicker(app));
+        Ok(())
+    }
+
+    /// OC-L10: Dismisses the policy picker modal without modifying policy state.
+    pub fn dismiss_policy_picker(&mut self) {
+        if matches!(self.active_overlay, Some(ActiveOverlay::PolicyPicker(_))) {
+            self.active_overlay = None;
+        }
+    }
+
+    /// OC-L10: Persists the chosen policy for the active policy picker app and dismisses on success.
+    pub fn select_policy_from_picker(&mut self, policy: AppPolicy) -> Result<(), CoordinatorError> {
+        if self.active_session.is_some() {
+            return Err(CoordinatorError::BlockedDuringFocus);
+        }
+        let pkg = match self.active_overlay.as_ref() {
+            Some(ActiveOverlay::PolicyPicker(app)) => app.package_name.clone(),
+            _ => return Err(CoordinatorError::PolicyPickerNotAllowed),
+        };
+        self.set_app_policy(&pkg, policy)?;
+        self.active_overlay = None;
+        Ok(())
     }
 
     /// OC-L10: Opens the 60-second foreground-only unlock wait modal for a locked `Distracting` app while idle.
@@ -619,7 +699,7 @@ impl SessionCoordinator {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
         let policy = self.launcher_config.policy_for(&app.package_name);
-        if self.active_unlock_wait.is_some()
+        if self.active_overlay.is_some()
             || policy != AppPolicy::Distracting
             || self
                 .launcher_config
@@ -627,16 +707,18 @@ impl SessionCoordinator {
         {
             return Err(CoordinatorError::UnlockWaitNotAllowed);
         }
-        self.active_unlock_wait = Some(UnlockWait::start(app, now_secs));
+        self.active_overlay = Some(ActiveOverlay::UnlockWait(UnlockWait::start(app, now_secs)));
         Ok(())
     }
 
     /// OC-L10: Dismisses any active unlock wait modal and discards its elapsed countdown progress.
     pub fn cancel_unlock_wait(&mut self) {
-        self.active_unlock_wait = None;
+        if matches!(self.active_overlay, Some(ActiveOverlay::UnlockWait(_))) {
+            self.active_overlay = None;
+        }
     }
 
-    /// OC-L10: Commits the selected resolution after the active foreground unlock wait reaches zero seconds.
+    /// OC-L10: Commits the selected resolution once the active unlock wait satisfies its staged threshold.
     pub fn confirm_unlock_wait(
         &mut self,
         resolution: UnlockResolution,
@@ -644,10 +726,10 @@ impl SessionCoordinator {
         if self.active_session.is_some() {
             return Err(CoordinatorError::BlockedDuringFocus);
         }
-        let Some(wait) = self.active_unlock_wait.as_ref() else {
+        let Some(ActiveOverlay::UnlockWait(wait)) = self.active_overlay.as_ref() else {
             return Err(CoordinatorError::UnlockWaitNotReady);
         };
-        if !wait.is_ready() {
+        if !wait.is_ready_for(resolution) {
             return Err(CoordinatorError::UnlockWaitNotReady);
         }
 
@@ -663,7 +745,7 @@ impl SessionCoordinator {
         }
         self.store.save_launcher_config(&updated)?;
         self.launcher_config = updated;
-        self.active_unlock_wait = None;
+        self.active_overlay = None;
         Ok(())
     }
 
@@ -734,7 +816,7 @@ fn handle_nav_event<H: NavCoordinatorHost>(host: &mut H, event: LauncherNavEvent
         LauncherNavEvent::Home => c.on_home_pressed(),
         LauncherNavEvent::Back => c.on_back_pressed(),
         LauncherNavEvent::Pause => c.on_pause_lifecycle(),
-        LauncherNavEvent::Resume => c.cancel_unlock_wait(),
+        LauncherNavEvent::Resume => c.clear_manage_apps_overlay(),
     });
 }
 
