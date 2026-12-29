@@ -617,3 +617,190 @@ fn test_launcher_config_temporary_unlocks_invariant_and_normalization() {
     assert!(!config.has_temporary_unlocks());
     assert_eq!(config.policy_for("com.youtube"), AppPolicy::Distracting);
 }
+
+/// Deterministic xorshift64 PRNG helper for reproducible property tests.
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Selects a deterministic timestamp exercising forward jumps, backward jumps,
+/// duplicate ticks, and `u64::MAX` saturation.
+fn next_timestamp(state: &mut u64, start_secs: u64, duration_secs: u64, prev: u64) -> u64 {
+    match next_u64(state) % 6 {
+        0 => prev,
+        1 => start_secs.saturating_sub(next_u64(state) % 10_000),
+        2 => prev.saturating_sub(next_u64(state) % duration_secs.saturating_add(60)),
+        3 => start_secs
+            .saturating_add(next_u64(state) % duration_secs.saturating_mul(2).saturating_add(1)),
+        4 => u64::MAX.saturating_sub(next_u64(state) % 4),
+        _ => prev.saturating_add(next_u64(state) % 120),
+    }
+}
+
+/// Over 250 deterministic random timestamp sequences, proves monotonic non-increasing
+/// countdowns within `[0, duration]` for `math::calculate_remaining_secs`,
+/// `FocusSession::evaluate_tick`, and `UnlockWait::evaluate_tick`, and proves
+/// `UnlockWait::is_ready()` never reverts from `true` to `false`.
+#[test]
+fn monotonic_countdown_and_clock_skew_invariants() {
+    let app = InstalledApp {
+        package_name: "com.example.distract".into(),
+        activity_name: "Main".into(),
+        label: "Distract".into(),
+    };
+    let mut state = 0x5EED_CAFE_BABE_1234_u64;
+
+    for seq in 0..250_usize {
+        let preset = DurationPreset::ALL[seq % DurationPreset::ALL.len()];
+        let preset_secs = preset.as_seconds();
+        let math_start = if seq % 25 == 0 {
+            u64::MAX.saturating_sub(next_u64(&mut state) % 120)
+        } else {
+            next_u64(&mut state) % (u64::MAX / 2_000)
+        };
+        let session_start_secs = math_start.min(u64::MAX / 1_000);
+        let target_end = math_start.saturating_add(preset_secs as u64);
+
+        let mut prev_math_rem = preset_secs;
+        let mut session = FocusSession::start(preset, session_start_secs * 1_000);
+        let mut prev_session_rem = preset_secs;
+        let mut wait = UnlockWait::start(app.clone(), math_start);
+        let mut prev_wait_rem = UNLOCK_WAIT_SECS;
+        let mut seen_ready = wait.is_ready();
+        let mut prev_ts = math_start;
+
+        for _ in 0..40 {
+            let ts = next_timestamp(&mut state, math_start, preset_secs as u64, prev_ts);
+            prev_ts = ts;
+
+            let math_rem = unscreen_core::math::calculate_remaining_secs(
+                target_end,
+                ts,
+                preset_secs,
+                prev_math_rem,
+            );
+            assert!(math_rem <= prev_math_rem);
+            assert!(math_rem <= preset_secs);
+            prev_math_rem = math_rem;
+
+            let session_rem = match session.evaluate_tick(ts) {
+                SessionTickResult::Running { remaining_secs } => remaining_secs,
+                SessionTickResult::Completed(_) => 0,
+            };
+            assert!(session_rem <= prev_session_rem);
+            assert!(session_rem <= preset_secs);
+            assert_eq!(session.last_known_remaining_secs, session_rem);
+            prev_session_rem = session_rem;
+
+            let wait_rem = wait.evaluate_tick(ts);
+            assert!(wait_rem <= prev_wait_rem);
+            assert!(wait_rem <= UNLOCK_WAIT_SECS);
+            assert_eq!(wait.remaining_secs(), wait_rem);
+            if seen_ready {
+                assert!(wait.is_ready());
+            }
+            seen_ready |= wait.is_ready();
+            prev_wait_rem = wait_rem;
+        }
+    }
+}
+
+/// Asserts temporary unlocks stay a subset of Distracting packages, Normal is
+/// omitted from both in-memory and serialized `policies`, and JSON roundtrips cleanly.
+fn assert_launcher_config_invariants(config: &LauncherConfig, packages: &[&str]) {
+    for (pkg, policy) in &config.policies {
+        assert_ne!(
+            *policy,
+            AppPolicy::Normal,
+            "Normal policy must never be stored for {pkg}"
+        );
+    }
+    for pkg in &config.temporary_unlocks {
+        assert_eq!(
+            config.policy_for(pkg),
+            AppPolicy::Distracting,
+            "Temporarily unlocked package {pkg} must be Distracting"
+        );
+    }
+    let json = serde_json::to_string(config).expect("serialize LauncherConfig");
+    let value: serde_json::Value =
+        serde_json::from_str(&json).expect("parse serialized LauncherConfig");
+    if let Some(policies) = value.get("policies").and_then(|v| v.as_object()) {
+        for (pkg, policy_val) in policies {
+            assert_ne!(
+                policy_val.as_str(),
+                Some("Normal"),
+                "Normal policy must never be serialized for {pkg}"
+            );
+        }
+    }
+    let roundtripped: LauncherConfig =
+        serde_json::from_str(&json).expect("deserialize LauncherConfig");
+    assert_eq!(roundtripped.policies, config.policies);
+    assert_eq!(roundtripped.temporary_unlocks, config.temporary_unlocks);
+    for pkg in packages {
+        assert_eq!(roundtripped.policy_for(pkg), config.policy_for(pkg));
+        assert_eq!(
+            roundtripped.is_temporarily_unlocked(pkg),
+            config.is_temporarily_unlocked(pkg)
+        );
+    }
+}
+
+/// Over 250 deterministic random operation sequences, proves `temporary_unlocks`
+/// remains a subset of `Distracting` packages and `AppPolicy::Normal` is never
+/// stored or serialized in `policies`.
+#[test]
+fn launcher_config_subset_and_sparse_normal_invariants() {
+    let packages = [
+        "com.example.alpha",
+        "com.example.beta",
+        "com.example.gamma",
+        "com.example.delta",
+        "com.example.epsilon",
+    ];
+    let policies = [
+        AppPolicy::Normal,
+        AppPolicy::Work,
+        AppPolicy::Occasional,
+        AppPolicy::Distracting,
+    ];
+    let mut state = 0xD00D_F00D_1234_5678_u64;
+
+    for _ in 0..250 {
+        let mut config = LauncherConfig::default();
+        for _ in 0..30 {
+            let pkg = packages[(next_u64(&mut state) as usize) % packages.len()];
+            match next_u64(&mut state) % 6 {
+                0 => {
+                    let policy = policies[(next_u64(&mut state) as usize) % policies.len()];
+                    config.set_policy(pkg, policy);
+                }
+                1 => {
+                    config.grant_temporary_unlock(pkg);
+                }
+                2 => {
+                    config.revoke_temporary_unlock(pkg);
+                }
+                3 => {
+                    config.clear_temporary_unlocks();
+                }
+                4 => {
+                    config.temporary_unlocks.insert(pkg.to_string());
+                    config.normalize();
+                }
+                _ => {
+                    let json = serde_json::to_string(&config).expect("serialize");
+                    config = serde_json::from_str(&json).expect("deserialize");
+                    config.normalize();
+                }
+            }
+            assert_launcher_config_invariants(&config, &packages);
+        }
+    }
+}
