@@ -149,7 +149,7 @@ On `Gentle` completion (`wake_up_alarm == false`), `CompletionAlarmReceiver.onRe
 
 | Symbol | Location | Contract |
 | :--- | :--- | :--- |
-| `DurationPreset` | `unscreen-core/src/models.rs` | 8 variants in `ALL` (`10m`–`120m`, `SevenHours` => `25_200s`, `"7h"`). |
+| `DurationPreset` | `unscreen-core/src/models.rs` | 8 variants in `ALL` (`5m`–`120m`, `SevenHours` => `25_200s`, `"7h"`). |
 | `CompletionAlarmMode` | `unscreen-core/src/models.rs` | `{ Gentle (#[default]), WakeUp }`; derived via `FocusSession::alarm_mode()`. |
 | `FocusSession.wake_up_alarm` | `unscreen-core/src/models.rs` | `#[serde(default)] pub wake_up_alarm: bool` (`false` on `start` and legacy JSON). |
 | `format_countdown` / `format_remaining_duration` | `unscreen-core/src/math.rs` | `>= 3600`: `H:MM:SS` / `{h}h {m:02}m {s:02}s`; `< 3600`: `MM:SS` / `{m}m {s:02}s`. |

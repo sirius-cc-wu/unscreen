@@ -295,3 +295,63 @@ fn test_launcher_config_temporary_unlocks_persistence_and_pruning() {
     assert!(!normalized.is_temporarily_unlocked("com.orphan"));
     assert_eq!(normalized.temporary_unlocks.len(), 1);
 }
+
+#[test]
+fn test_legacy_ten_minutes_preset_deserializes_alongside_five_minutes() {
+    let tmp = tempdir().expect("Failed to create tempdir");
+    let store = JsonStore::new(tmp.path()).expect("Failed to initialize store");
+    let active_path = tmp.path().join(JsonStore::ACTIVE_SESSION_FILE);
+    let history_path = tmp.path().join(JsonStore::SESSION_HISTORY_FILE);
+
+    let legacy_active_json = r#"{
+        "id": 1700000000000,
+        "preset": "TenMinutes",
+        "started_at_epoch_secs": 1700000000,
+        "target_end_epoch_secs": 1700000600,
+        "last_known_remaining_secs": 420,
+        "state": "Active"
+    }"#;
+    std::fs::write(&active_path, legacy_active_json).expect("Failed to write active_session.json");
+
+    let active = store
+        .load_active()
+        .expect("Legacy TenMinutes active_session.json must deserialize")
+        .expect("Expected Some(FocusSession)");
+    assert_eq!(active.preset, DurationPreset::TenMinutes);
+    assert_eq!(active.preset.as_str(), "10m");
+    assert_eq!(active.preset.as_seconds(), 600);
+    assert_eq!(active.last_known_remaining_secs, 420);
+
+    let history_json = r#"[
+        {
+            "id": 2000,
+            "preset": "FiveMinutes",
+            "started_at_epoch_secs": 1700002000,
+            "ended_at_epoch_secs": 1700002300,
+            "planned_secs": 300,
+            "elapsed_secs": 300,
+            "state": "Completed"
+        },
+        {
+            "id": 1000,
+            "preset": "TenMinutes",
+            "started_at_epoch_secs": 1700001000,
+            "ended_at_epoch_secs": 1700001600,
+            "planned_secs": 600,
+            "elapsed_secs": 600,
+            "state": "Completed"
+        }
+    ]"#;
+    std::fs::write(&history_path, history_json).expect("Failed to write session_history.json");
+
+    let history = store
+        .get_session_history()
+        .expect("History with TenMinutes and FiveMinutes must deserialize");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].preset, DurationPreset::FiveMinutes);
+    assert_eq!(history[0].preset.as_str(), "5m");
+    assert_eq!(history[0].preset.as_seconds(), 300);
+    assert_eq!(history[1].preset, DurationPreset::TenMinutes);
+    assert_eq!(history[1].preset.as_str(), "10m");
+    assert_eq!(history[1].preset.as_seconds(), 600);
+}

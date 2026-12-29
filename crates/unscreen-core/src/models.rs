@@ -10,6 +10,9 @@ pub type SessionId = u64;
 /// Standardized discrete focus duration presets to eliminate decision fatigue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DurationPreset {
+    FiveMinutes,
+    /// Legacy preset retained outside `ALL` for backward-compatible deserialization
+    /// of persisted `session_history.json` and `active_session.json`.
     TenMinutes,
     TwentyMinutes,
     ThirtyMinutes,
@@ -21,9 +24,9 @@ pub enum DurationPreset {
 }
 
 impl DurationPreset {
-    /// All available presets in ascending order of duration.
+    /// All selectable presets in ascending order of duration (excludes legacy `TenMinutes`).
     pub const ALL: [DurationPreset; 8] = [
-        DurationPreset::TenMinutes,
+        DurationPreset::FiveMinutes,
         DurationPreset::TwentyMinutes,
         DurationPreset::ThirtyMinutes,
         DurationPreset::FortyFiveMinutes,
@@ -36,6 +39,7 @@ impl DurationPreset {
     /// Returns the target duration in seconds for this preset.
     pub fn as_seconds(&self) -> u32 {
         match self {
+            Self::FiveMinutes => 300,
             Self::TenMinutes => 600,
             Self::TwentyMinutes => 1200,
             Self::ThirtyMinutes => 1800,
@@ -47,9 +51,10 @@ impl DurationPreset {
         }
     }
 
-    /// Returns the short label representation (e.g. "10m", "45m", "120m", "7h").
+    /// Returns the short label representation (e.g. "5m", "45m", "120m", "7h").
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::FiveMinutes => "5m",
             Self::TenMinutes => "10m",
             Self::TwentyMinutes => "20m",
             Self::ThirtyMinutes => "30m",
