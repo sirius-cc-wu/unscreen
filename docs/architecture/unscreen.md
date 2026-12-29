@@ -21,7 +21,7 @@ tags: [architecture, contract, ddd, ssd, ubiquitous-language, unscreen]
 ### Ubiquitous Language Glossary
 | Domain Term | Canonical Meaning & Semantic Boundary |
 | :--- | :--- |
-| `DurationPreset` | Discrete focus duration choices: `TenMinutes` (600s), `TwentyMinutes` (1200s), `ThirtyMinutes` (1800s), `FortyFiveMinutes` (2700s), `SixtyMinutes` (3600s), `NinetyMinutes` (5400s), `OneHundredTwentyMinutes` (7200s), `SevenHours` (25200s). |
+| `DurationPreset` | Discrete focus duration choices in `ALL`: `FiveMinutes` (300s), `TwentyMinutes` (1200s), `ThirtyMinutes` (1800s), `FortyFiveMinutes` (2700s), `SixtyMinutes` (3600s), `NinetyMinutes` (5400s), `OneHundredTwentyMinutes` (7200s), `SevenHours` (25200s). Legacy `TenMinutes` (600s, `"10m"`) is retained outside `ALL` solely for backward-compatible deserialization of persisted `session_history.json` and `active_session.json`. |
 | `FocusSession` | The Aggregate Root representing an individual session from inception through completion or abandonment. |
 | `SessionState` | Discrete lifecycle states: `Active`, `Completed`, `Abandoned`. (App `Idle` is the absence of an active session). |
 | `GentleFriction` | Mindful speed bump modal in the UI presentation layer intercepting exit/back gestures during an active session, requiring explicit confirmation before abandonment. |
@@ -48,7 +48,8 @@ pub type SessionId = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DurationPreset {
-    TenMinutes,
+    FiveMinutes,
+    TenMinutes, // legacy serde-only variant (excluded from ALL)
     TwentyMinutes,
     ThirtyMinutes,
     FortyFiveMinutes,
@@ -61,6 +62,7 @@ pub enum DurationPreset {
 impl DurationPreset {
     pub fn as_seconds(&self) -> u32 {
         match self {
+            Self::FiveMinutes => 300,
             Self::TenMinutes => 600,
             Self::TwentyMinutes => 1200,
             Self::ThirtyMinutes => 1800,
