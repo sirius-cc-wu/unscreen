@@ -2,10 +2,11 @@
 type: "Requirements"
 title: "Unscreen Minimalist Launcher Requirements"
 description: "Prescriptive behavioral rules (L1-L4, L6-L13) and acceptance scenarios for Unscreen's session-gated minimalist text-only Android Home launcher, including the direct Policy Picker for non-Distracting apps and the staged 30s/60s foreground unlock wait with 1-session auto-relock."
-status: "draft"
+status: "accepted"
 date: "2026-12-29"
 tags: [requirements, bdd, launcher, android, focus]
 generated: { by: "agent/thinker", at: "2026-12-29T23:15:00+08:00" }
+verified: { by: "human:sirius", at: "2026-12-29T23:37:00+08:00" }
 ---
 
 # Unscreen Minimalist Launcher — BDD Requirements
